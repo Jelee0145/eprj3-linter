@@ -9,10 +9,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from eprj3_linter.autofix import apply_fix_plans, compute_fix_plan, list_backups, undo_last_fix
 from eprj3_linter.models import LintConfig
 from eprj3_linter.parser import load_project
+from eprj3_linter.preview import export_preview_image
 from eprj3_linter.rules.engine import LinterEngine
 
 _INDEX_HTML = r"""<!DOCTYPE html>
@@ -133,6 +135,40 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 8px;
+    }
+    .preview-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-bottom: 18px;
+      padding: 12px 16px;
+    }
+    .preview-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .preview-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .preview-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 12px;
+    }
+    .preview-slot {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      background: #0d1117;
+      min-height: 120px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .preview-slot-title { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .preview-slot img { max-width: 100%; border-radius: 4px; background: #fff; }
+    .preview-msg { font-size: 12px; color: var(--muted); }
+      border-radius: 8px;
       color: var(--ok);
       font-size: 15px;
     }
@@ -163,6 +199,22 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   </header>
   <main>
     <div class="summary-bar" id="summary-bar">正在加载审图结果...</div>
+    <section id="preview-panel" class="preview-panel">
+      <div class="preview-head">
+        <h2>工程真实预览图 (lceda-pro)</h2>
+        <button onclick="loadPreviews(true)">刷新预览</button>
+      </div>
+      <div class="preview-grid">
+        <div class="preview-slot">
+          <div class="preview-slot-title">原理图预览 (SCH)</div>
+          <div id="preview-sch" class="preview-msg">按需加载中...</div>
+        </div>
+        <div class="preview-slot">
+          <div class="preview-slot-title">PCB 预览 (PCB)</div>
+          <div id="preview-pcb" class="preview-msg">按需加载中...</div>
+        </div>
+      </div>
+    </section>
     <div id="issues-container"></div>
   </main>
   <div class="toast" id="toast"></div>
@@ -195,6 +247,28 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       const res = await fetch('/api/report');
       const data = await res.json();
       renderReport(data);
+    }
+
+    async function loadPreviewKind(kind, force = false) {
+      const el = document.getElementById(`preview-${kind}`);
+      if (!el) return;
+      el.textContent = force ? '正在重新导出...' : '按需加载中...';
+      try {
+        const res = await fetch(`/api/preview?kind=${kind}${force ? '&force=1' : ''}`);
+        const data = await res.json();
+        if (data.ok && data.image_url) {
+          el.innerHTML = `<img src="${data.image_url}" alt="${kind} preview" />`;
+        } else {
+          el.textContent = data.error || '暂无可用预览图';
+        }
+      } catch (err) {
+        el.textContent = '预览加载失败（不影响审图与修复）';
+      }
+    }
+
+    function loadPreviews(force = false) {
+      loadPreviewKind('sch', force);
+      loadPreviewKind('pcb', force);
     }
 
     async function applyFix(target) {
@@ -266,6 +340,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     }
 
     loadReport();
+    loadPreviews();
   </script>
 </body>
 </html>
@@ -325,12 +400,37 @@ def create_app_server(
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/", "/index.html"):
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
                 self._send_html(_INDEX_HTML)
                 return
-            if self.path == "/api/report":
+            if parsed.path == "/api/report":
                 with lock:
                     self._send_json(build_ui_report(target, cfg))
+                return
+            if parsed.path == "/api/preview":
+                qs = parse_qs(parsed.query)
+                kind = (qs.get("kind") or ["sch"])[0]
+                force = (qs.get("force") or ["0"])[0] in {"1", "true", "yes"}
+                res = export_preview_image(target, kind, force=force)
+                payload = res.to_dict()
+                if res.ok and res.image_path:
+                    payload["image_url"] = f"/api/preview/image?kind={kind}&t={Path(res.image_path).stat().st_mtime_ns}"
+                self._send_json(payload)
+                return
+            if parsed.path == "/api/preview/image":
+                qs = parse_qs(parsed.query)
+                kind = (qs.get("kind") or ["sch"])[0]
+                res = export_preview_image(target, kind, force=False)
+                if not res.ok or not res.image_path or not Path(res.image_path).is_file():
+                    self._send_json({"error": res.error or "预览图不存在"}, HTTPStatus.NOT_FOUND)
+                    return
+                img_bytes = Path(res.image_path).read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(img_bytes)))
+                self.end_headers()
+                self.wfile.write(img_bytes)
                 return
             self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
 

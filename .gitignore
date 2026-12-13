@@ -9,6 +9,7 @@ build/
 venv/
 .pytest_cache/
 .eprj3_linter_backups/
+.eprj3_linter_previews/
 cases/real_samples/
 .coverage
 htmlcov/

@@ -156,6 +156,125 @@ class AutofixAndServerTests(unittest.TestCase):
             self.assertEqual(fix_payload["report"]["summary"]["total"], 0)
             self.assertEqual(undo_payload["report"]["summary"]["total"], 4)
 
+    def test_preview_export_mock_and_cache(self) -> None:
+        import base64
+        from unittest.mock import patch
+
+        from eprj3_linter.preview import export_preview_image
+
+        fake_png = b"\x89PNG\r\n\x1a\nfake-preview-bytes"
+        calls: list[list[str]] = []
+
+        def fake_run(_exe: Path, args: list[str], timeout_sec: int = 30) -> dict:
+            calls.append(args)
+            if args[0] == "open":
+                return {"ok": True, "value": {"sessionId": "sess-123"}}
+            if args[0] == "invoke":
+                return {
+                    "ok": True,
+                    "value": {
+                        "ok": True,
+                        "mimeType": "image/png",
+                        "base64": base64.b64encode(fake_png).decode("ascii"),
+                    },
+                }
+            if args[0] == "session":
+                return {"ok": True}
+            return {"ok": False}
+
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "proj"
+            shutil.copytree(CASES_DIR / "05_typec_555_breathing_led_clean", proj_dir)
+            with (
+                patch("eprj3_linter.preview.find_lceda_cli", return_value=Path("lceda-pro.exe")),
+                patch("eprj3_linter.preview._run_lceda_json", side_effect=fake_run),
+            ):
+                res1 = export_preview_image(proj_dir, "sch")
+                self.assertTrue(res1.ok)
+                self.assertTrue(res1.available)
+                self.assertFalse(res1.cached)
+                self.assertIsNotNone(res1.image_path)
+                self.assertEqual(Path(res1.image_path).read_bytes(), fake_png)
+                self.assertEqual([c[0] for c in calls], ["open", "invoke", "session"])
+                self.assertIn("sess-123", calls[2])
+                self.assertIn("--destroy", calls[2])
+
+                # 第二次命中缓存，不再调用 CLI
+                res2 = export_preview_image(proj_dir, "sch")
+                self.assertTrue(res2.ok)
+                self.assertTrue(res2.cached)
+                self.assertEqual(len(calls), 3)
+
+    def test_preview_graceful_degradation_when_cli_missing(self) -> None:
+        from unittest.mock import patch
+
+        from eprj3_linter.preview import export_preview_image
+
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "proj"
+            shutil.copytree(CASES_DIR / "05_typec_555_breathing_led_clean", proj_dir)
+            with patch("eprj3_linter.preview.find_lceda_cli", return_value=None):
+                res = export_preview_image(proj_dir, "pcb")
+                self.assertFalse(res.ok)
+                self.assertFalse(res.available)
+                self.assertIn("lceda-pro", res.error or "")
+
+    def test_http_serve_preview_endpoints(self) -> None:
+        import base64
+        from unittest.mock import patch
+
+        fake_png = b"\x89PNG\r\n\x1a\nhttp-preview"
+
+        def fake_run(_exe: Path, args: list[str], timeout_sec: int = 30) -> dict:
+            if args[0] == "open":
+                return {"ok": True, "value": {"sessionId": "sess-http"}}
+            if args[0] == "invoke":
+                return {
+                    "ok": True,
+                    "value": {
+                        "ok": True,
+                        "mimeType": "image/png",
+                        "base64": base64.b64encode(fake_png).decode("ascii"),
+                    },
+                }
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "proj"
+            shutil.copytree(CASES_DIR / "05_typec_555_breathing_led_clean", proj_dir)
+
+            server = create_app_server(proj_dir, host="127.0.0.1", port=0)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/") as r:
+                    html = r.read().decode("utf-8")
+                self.assertIn("preview-panel", html)
+
+                with patch("eprj3_linter.preview.find_lceda_cli", return_value=None):
+                    with urllib.request.urlopen(f"{base}/api/preview?kind=sch") as r:
+                        degraded = json.loads(r.read().decode("utf-8"))
+                    self.assertFalse(degraded["ok"])
+                    self.assertFalse(degraded["available"])
+
+                with (
+                    patch("eprj3_linter.preview.find_lceda_cli", return_value=Path("lceda-pro.exe")),
+                    patch("eprj3_linter.preview._run_lceda_json", side_effect=fake_run),
+                ):
+                    with urllib.request.urlopen(f"{base}/api/preview?kind=sch") as r:
+                        ok_meta = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(ok_meta["ok"])
+                    self.assertIn("/api/preview/image?kind=sch", ok_meta["image_url"])
+
+                    with urllib.request.urlopen(f"{base}{ok_meta['image_url']}") as r:
+                        self.assertEqual(r.headers.get("Content-Type"), "image/png")
+                        self.assertEqual(r.read(), fake_png)
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
