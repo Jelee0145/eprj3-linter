@@ -66,25 +66,38 @@ def _cache_file_for(proj_dir: Path, kind: str, target_doc: Path) -> Path:
     return proj_dir / PREVIEW_CACHE_DIR / f"{kind}_{digest}.png"
 
 
-def _build_render_js(kind: str) -> str:
+def _build_render_js(kind: str, doc_uuid: str = "") -> str:
     if kind == "sch":
-        open_doc_js = (
-            "const infos = await eda.dmt_Schematic.getAllSchematicsInfo();"
-            "if (infos && infos.length > 0 && infos[0].pages && infos[0].pages.length > 0) {"
-            "  await eda.dmt_EditorControl.openDocument(infos[0].pages[0].uuid);"
+        wait_list_js = (
+            "let docs = null;"
+            "for (let i = 0; i < 30; i++) {"
+            "  docs = await eda.dmt_Schematic.getAllSchematicPagesInfo();"
+            "  if (docs && docs.length > 0) break;"
+            "  await new Promise(r => setTimeout(r, 300));"
             "}"
+            "if (!docs || docs.length === 0) { return { ok: false, error: 'no schematic pages' }; }"
         )
     else:
-        open_doc_js = (
-            "const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();"
-            "if (pcbs && pcbs.length > 0) {"
-            "  await eda.dmt_EditorControl.openDocument(pcbs[0].uuid);"
+        wait_list_js = (
+            "let docs = null;"
+            "for (let i = 0; i < 30; i++) {"
+            "  docs = await eda.dmt_Pcb.getAllPcbsInfo();"
+            "  if (docs && docs.length > 0) break;"
+            "  await new Promise(r => setTimeout(r, 300));"
             "}"
+            "if (!docs || docs.length === 0) { return { ok: false, error: 'no pcbs' }; }"
         )
+    target_expr = f"({doc_uuid!r} || docs[0].uuid)" if doc_uuid else "docs[0].uuid"
     return (
-        f"{open_doc_js}"
-        "const blob = await eda.dmt_EditorControl.getCurrentRenderedAreaImage();"
-        "if (!blob) { return { ok: false, error: 'getCurrentRenderedAreaImage returned empty' }; }"
+        f"{wait_list_js}"
+        f"const tabId = await eda.dmt_EditorControl.openDocument({target_expr});"
+        "let blob = null;"
+        "for (let attempt = 0; attempt < 15; attempt++) {"
+        "  blob = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tabId);"
+        "  if (blob && blob.size > 0) break;"
+        "  await new Promise(r => setTimeout(r, 300));"
+        "}"
+        "if (!blob || blob.size === 0) { return { ok: false, error: 'getCurrentRenderedAreaImage returned empty' }; }"
         "const buf = await blob.arrayBuffer();"
         "const bytes = new Uint8Array(buf);"
         "let bin = '';"
@@ -166,9 +179,13 @@ def export_preview_image(
             )
 
         try:
+            from eprj3_linter.parser import parse_record_stream
+
+            doc_head, _, _ = parse_record_stream(target_doc)
+            doc_uuid = doc_head.uuid if doc_head else ""
             inv_resp = _run_lceda_json(
                 exe,
-                ["invoke", "--session", str(session_id), "--code", _build_render_js(kind)],
+                ["invoke", "--session", str(session_id), "--code", _build_render_js(kind, doc_uuid)],
                 timeout_sec=timeout_sec,
             )
             if not inv_resp.get("ok"):
