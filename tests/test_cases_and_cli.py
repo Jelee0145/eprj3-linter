@@ -55,6 +55,22 @@ class CasesAndCliTests(unittest.TestCase):
         self.assertEqual(data["summary"]["total"], 0)
         self.assertEqual(data["summary"]["parse_issues"], 0)
 
+    def test_case_05_typec_555_breathing_led_clean(self) -> None:
+        code, data, elapsed = _run_cli_json(
+            "05_typec_555_breathing_led_clean", ["--fail-on", "warning"]
+        )
+        self.assertEqual(code, 0)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(data["summary"]["total"], 0)
+        self.assertEqual(data["summary"]["parse_issues"], 0)
+
+    def test_case_06_typec_555_breathing_led_defective(self) -> None:
+        code, data, elapsed = _run_cli_json("06_typec_555_breathing_led_defective")
+        self.assertEqual(code, 1)
+        self.assertLess(elapsed, 2.0)
+        rule_ids = {f["rule_id"] for f in data["findings"]}
+        self.assertEqual(rule_ids, {"SCH-CC-001", "PCB-SILK-001", "PCB-TRACE-001"})
+
     def test_list_rules_cli(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
