@@ -1,0 +1,4 @@
+{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"a000000000000021","client":"c000000000000021","ticket":1}|
+{"type":"META","ticket":2,"id":"META"}||{"schematic":"s000000000000021","title":"Sheet1","source":"","zIndex":0}|
+{"type":"COMPONENT","ticket":3,"id":"c300000000000001"}||{"zIndex":1,"yAxisDirection":"up","locked":false,"partId":"part000000000021","x":100,"y":-100,"rotation":0,"isMirror":false,"attrs":{"DeviceName":"ESP32-S3","Devices":"dev_mcu","FootprintName":"QFN-56","Footprints":"fp_qfn56","SymbolName":"ESP32-S3","Symbols":"sym_mcu"}}|
+{"type":"ATTR","ticket":4,"id":"a300000000000001"}||{"zIndex":2,"yAxisDirection":"up","locked":false,"parentId":"c300000000000001","key":"Designator","value":"U1","keyVisible":false,"valueVisible":true,"x":100,"y":-90,"rotation":0,"color":null,"fillColor":null,"fontFamily":null,"fontSize":null,"underline":false,"italic":false,"fontWeight":false,"align":"LEFT_BOTTOM"}|

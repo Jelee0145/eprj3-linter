@@ -1,0 +1,21 @@
+{
+  "name": "02_pcb_silk_and_width_violations",
+  "format": "folder",
+  "archive": false,
+  "ticket": 100,
+  "g_ticket": 100,
+  "boards": [],
+  "pcb_count": 1,
+  "default_sheet": "Sheet1",
+  "profile": {
+    "boards": {"b000000000000021": {"uuid": "b000000000000021", "title": "Board1", "zIndex": 0}},
+    "schematics": {"s000000000000021": {"uuid": "s000000000000021", "name": "Main", "board": "b000000000000021", "source": "", "version": "1", "updateTime": 1765500000000}},
+    "sheets": {"a000000000000021": {"uuid": "a000000000000021", "title": "Sheet1", "schematic_uuid": "s000000000000021", "zIndex": 0, "source": "", "version": "1", "updateTime": 1765500000000}},
+    "pcbs": {"p000000000000021": {"uuid": "p000000000000021", "title": "Board1", "board": "b000000000000021", "parent_uuid": "", "source": "", "version": "1", "updateTime": 1765500000000}},
+    "panels": {},
+    "blockSymbols": {},
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "config": {"defaultSheet": "a000000000000021", "settings": {}}
+}
