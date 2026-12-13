@@ -68,18 +68,28 @@ def find_lceda_cli(explicit_path: str | Path | None = None) -> Path | None:
     return None
 
 
+def _decode_cli_output(raw: bytes) -> str:
+    """解码 lceda-pro CLI 输出，优先 UTF-8，回退 GBK/CP936，最后替换非法字节。"""
+    if not raw:
+        return ""
+    for encoding in ("utf-8-sig", "gbk", "cp936"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _run_lceda_json(cli_path: Path, args: list[str], timeout_sec: int = 30) -> dict[str, Any]:
     proc = subprocess.run(
         [str(cli_path), *args],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        text=False,
         timeout=timeout_sec,
         check=False,
     )
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
+    stdout = _decode_cli_output(proc.stdout or b"").strip()
+    stderr = _decode_cli_output(proc.stderr or b"").strip()
     # lceda-pro 正常返回单行 JSON；若包含前后置日志则提取最后一行 JSON
     for line in reversed(stdout.splitlines()):
         s = line.strip()

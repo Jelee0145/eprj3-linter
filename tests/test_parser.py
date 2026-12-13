@@ -77,6 +77,71 @@ class ParserTests(unittest.TestCase):
         self.assertAlmostEqual(pad_a5.center_x_mm, 960.0 * PCB_MIL_TO_MM)
         self.assertTrue(bool(pad_a5.parent_component_id))
 
+    def test_empty_payload_without_trailing_pipe(self) -> None:
+        stream = "\n".join(
+            [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"s1","client":"c1"}|',
+                '{"type":"ATTR","ticket":2,"id":"a1"}||{"parentId":"u1","key":"Name","val":"R1"}|',
+                '{"type":"ATTR","ticket":3,"id":"a2"}||',
+                '{"type":"ATTR","ticket":4,"id":"a3"}|||',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "empty_payload.esch2"
+            p.write_text(stream + "\n", encoding="utf-8")
+            doc_head, records, issues = parse_record_stream(p)
+        self.assertEqual(issues, [])
+        self.assertIsNotNone(doc_head)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].record_id, "a1")
+
+    def test_dochead_scope_isolation_and_wire_line_group(self) -> None:
+        from eprj3_linter.parser import _build_sch_document
+
+        stream = "\n".join(
+            [
+                '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym1","client":"c1"}|',
+                '{"type":"PIN","ticket":2,"id":"e4"}||{"partId":"sym1","x":0,"y":0}|',
+                '{"type":"DOCHEAD","ticket":3}||{"docType":"SCH_PAGE","uuid":"page1","client":"c1"}|',
+                '{"type":"COMPONENT","ticket":4,"id":"e4"}||{"partId":"sym1","x":100,"y":200,"yAxisDirection":"up"}|',
+                '{"type":"WIRE","ticket":5,"id":"w1"}||{"zIndex":1}|',
+                '{"type":"LINE","ticket":6,"id":"l1"}||{"startX":250,"startY":745,"endX":315,"endY":745,"lineGroup":"w1","yAxisDirection":"up"}|',
+            ]
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "scoped.esch2"
+            p.write_text(stream + "\n", encoding="utf-8")
+            doc_head, records, issues = parse_record_stream(p)
+            doc = _build_sch_document(p, doc_head, records)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(doc.pins), 0)
+        self.assertEqual(len(doc.components), 1)
+        self.assertEqual(doc.components[0].id, "e4")
+        self.assertEqual(len(doc.wires), 1)
+        self.assertEqual(len(doc.wires[0].segments), 1)
+        self.assertAlmostEqual(doc.wires[0].segments[0].start_y, -745.0)
+
+    def test_decode_cli_output_utf8_and_gbk(self) -> None:
+        from eprj3_linter.lceda_cli import _decode_cli_output
+
+        text = '{"ok":false,"message":"中文校验提示"}'
+        self.assertEqual(_decode_cli_output(text.encode("utf-8")), text)
+        self.assertEqual(_decode_cli_output(text.encode("gbk")), text)
+
+    def test_real_sample_stm32_ruler_no_false_positives(self) -> None:
+        from eprj3_linter.models import LintConfig
+        from eprj3_linter.rules.engine import LinterEngine
+
+        sample_dir = Path(__file__).resolve().parents[1] / "cases" / "real_samples" / "STM32Ruler_Demo.eprj3"
+        if not sample_dir.exists():
+            self.skipTest("real_samples/STM32Ruler_Demo.eprj3 not present")
+        proj = load_project(sample_dir)
+        self.assertEqual(proj.parse_issues, [])
+        report = LinterEngine().run(proj, LintConfig())
+        rule_ids = [f.rule_id for f in report.findings]
+        self.assertNotIn("SCH-PWR-001", rule_ids)
+        self.assertNotIn("PCB-SILK-001", rule_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

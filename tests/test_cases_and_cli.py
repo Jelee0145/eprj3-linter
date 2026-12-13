@@ -87,7 +87,7 @@ class CasesAndCliTests(unittest.TestCase):
     def test_lceda_cli_format_validate_all_cases(self) -> None:
         cli_bin = find_lceda_cli()
         self.assertIsNotNone(cli_bin, "未找到 lceda-pro 可执行文件")
-        for case_dir in sorted(p for p in CASES_DIR.iterdir() if p.is_dir()):
+        for case_dir in sorted(p for p in CASES_DIR.iterdir() if p.is_dir() and p.name != "real_samples"):
             results = validate_project_files(case_dir, cli_path=cli_bin)
             self.assertGreaterEqual(len(results), 2)
             for res in results:

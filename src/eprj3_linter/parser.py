@@ -87,22 +87,24 @@ def parse_record_stream(
     - 同 `(type, id)` 遵循最终一致性：取 `ticket` 更大者；`ticket` 相同时取 `client` 更小者
     """
     issues: list[ParseIssue] = []
-    doc_head: DocHead | None = None
     doc_deleted = False
 
-    # key: (record_type, record_id) -> (ticket, client, is_deleted, RawRecord | None)
-    merged: dict[tuple[str, str], tuple[int, str, bool, RawRecord | None]] = {}
-    anonymous_records: list[RawRecord] = []
+    # 按 DOCHEAD 划分子文档作用域：内嵌 SYMBOL / FOOTPRINT / DEVICE / BLOB 与主文档 (SCH_PAGE / PCB) 隔离
+    # scopes[scope_idx] = (doc_head, merged_dict, anonymous_list)
+    scopes: list[
+        tuple[
+            DocHead | None,
+            dict[tuple[str, str], tuple[int, str, bool, RawRecord | None]],
+            list[RawRecord],
+        ]
+    ] = [(None, {}, [])]
+    current_scope = 0
 
     text = file_path.read_text(encoding="utf-8-sig")
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
-        if line.endswith("|"):
-            line = line[:-1]
-            if not line:
-                continue
 
         if "||" not in line:
             issues.append(
@@ -115,6 +117,8 @@ def parse_record_stream(
             continue
 
         header_str, payload_str = line.split("||", 1)
+        if payload_str.endswith("|"):
+            payload_str = payload_str[:-1]
         try:
             header = json.loads(header_str)
         except json.JSONDecodeError as exc:
@@ -151,7 +155,8 @@ def parse_record_stream(
         ticket = _as_int(header.get("ticket"), 0)
         rec_id_raw = header.get("id")
         rec_id = str(rec_id_raw) if rec_id_raw is not None else None
-        header_client = str(header.get("client") or (doc_head.client if doc_head else ""))
+        cur_doc_head, merged, anonymous_records = scopes[current_scope]
+        header_client = str(header.get("client") or (cur_doc_head.client if cur_doc_head else ""))
 
         if rec_type == "DELETE_DOC":
             doc_deleted = True
@@ -179,7 +184,7 @@ def parse_record_stream(
                     )
                 )
                 continue
-            doc_head = DocHead(
+            new_doc_head = DocHead(
                 doc_type=str(payload.get("docType", "")),
                 uuid=str(payload.get("uuid", "")),
                 client=str(payload.get("client", "")),
@@ -188,6 +193,11 @@ def parse_record_stream(
                 version=payload.get("version"),
                 edit_version=payload.get("editVersion"),
             )
+            if cur_doc_head is None and not merged and not anonymous_records:
+                scopes[current_scope] = (new_doc_head, merged, anonymous_records)
+            else:
+                scopes.append((new_doc_head, {}, []))
+                current_scope = len(scopes) - 1
             continue
 
         is_deleted = payload == "" or payload is None
@@ -229,13 +239,25 @@ def parse_record_stream(
             if ticket > old_ticket or (ticket == old_ticket and header_client < old_client):
                 merged[key] = (ticket, header_client, is_deleted, record)
 
-    if doc_deleted:
-        return doc_head, [], issues
+    # 选取主文档作用域：优先 SCH_PAGE / PCB / SHEET，否则取最后一个带 DOCHEAD 的作用域
+    main_idx = 0
+    for idx, (dh, _, _) in enumerate(scopes):
+        if dh is not None and dh.doc_type.upper() in {"SCH_PAGE", "PCB", "SHEET"}:
+            main_idx = idx
+    if main_idx == 0:
+        for idx, (dh, _, _) in enumerate(scopes):
+            if dh is not None:
+                main_idx = idx
 
-    records = [entry[3] for entry in merged.values() if not entry[2] and entry[3] is not None]
-    records.extend(anonymous_records)
+    main_doc_head, main_merged, main_anonymous = scopes[main_idx]
+
+    if doc_deleted:
+        return main_doc_head, [], issues
+
+    records = [entry[3] for entry in main_merged.values() if not entry[2] and entry[3] is not None]
+    records.extend(main_anonymous)
     records.sort(key=lambda r: r.line_no)
-    return doc_head, records, issues
+    return main_doc_head, records, issues
 
 
 def _norm_sch_y(value: float, y_axis_direction: str | None) -> float:
