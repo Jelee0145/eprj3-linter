@@ -126,6 +126,31 @@ def _should_fail(report: LintReport, fail_on: str) -> bool:
     return False
 
 
+def _run_serve(argv: list[str]) -> int:
+    from eprj3_linter.server import serve_project
+
+    p = argparse.ArgumentParser(prog="eprj3-linter serve", description="启动 PR Review 风格本地 Web UI")
+    p.add_argument("project", help=".eprj3 工程目录或索引文件路径")
+    p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    p.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+    p.add_argument("--min-width-mil", type=float, default=6.0)
+    p.add_argument("--min-clearance-mil", type=float, default=6.0)
+    args = p.parse_args(argv)
+    cfg = LintConfig(
+        min_trace_width_mil=args.min_width_mil,
+        min_clearance_mil=args.min_clearance_mil,
+    )
+    serve_project(
+        args.project,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_browser,
+        config=cfg,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows 终端下确保 UTF-8 输出不乱码
     if hasattr(sys.stdout, "reconfigure"):
@@ -134,8 +159,16 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args and raw_args[0] == "serve":
+        return _run_serve(raw_args[1:])
+    if raw_args and raw_args[0] == "mcp":
+        from eprj3_linter.mcp_server import run_mcp_stdio
+
+        return run_mcp_stdio()
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_args)
 
     if args.list_rules:
         rules = default_rules()

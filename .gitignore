@@ -8,6 +8,7 @@ build/
 .venv/
 venv/
 .pytest_cache/
+.eprj3_linter_backups/
 .coverage
 htmlcov/
 *.log

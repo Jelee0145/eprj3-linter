@@ -91,7 +91,28 @@ PYTHONPATH=src python -m eprj3_linter cases/02_pcb_silk_and_width_violations --l
 
 # 输出 JSON 报告并用自定义制程阈值（如 8 mil 线宽/间距）
 PYTHONPATH=src python -m eprj3_linter cases/04_clean_reference_board --min-width-mil 8 --min-clearance-mil 8 --json
+
+# 启动 PR Review 风格本地 Web UI（支持 Diff 预览、一键修复与一键撤销）
+PYTHONPATH=src python -m eprj3_linter serve cases/06_typec_555_breathing_led_defective
+
+# 启动 stdio 模式 MCP Server（供 Claude Code / Cursor / Alma 等 AI 客户端接入）
+PYTHONPATH=src python -m eprj3_linter mcp
 ```
+
+### PR Review 审图工作台 & 自动修复引擎
+
+- **`eprj3-linter serve <project> [--port 8765] [--no-browser]`**：零前端构建启动本地 HTTP 服务，以类 PR Review 界面展示每条 Issue 的定位行号、修复前后行级 Diff，并提供：
+  - **高确定性规则一键修复**：支持 `PCB-TRACE-001`（线宽加粗至阈值）、`PCB-SILK-001`（丝印坐标移出焊盘外接框）、`SCH-CC-001`（已有接地电阻阻值修正为 `5.1k`）；修改自动保留 `LF` 换行并重跑校验。
+  - **自动备份与一键撤销**：每次修复前自动保存快照至 `.eprj3_linter_backups/`，支持界面与 MCP 一键回滚。
+  - **人工建议项隔离**：如 `SCH-PWR-001`（电源引脚悬空）或异网络布线间距冲突等需人工飞线/重布线的问题，仅提供修复建议，不提供自动修改。
+
+### MCP Server（stdio 模式）
+
+`eprj3-linter mcp` 基于同一套规则与修复引擎提供标准 JSON-RPC 2.0 工具：
+- `list_rules`：列出内置规则及是否支持自动修复
+- `lint`：对指定 `.eprj3` 工程执行审图并返回结构化报告与修复 Diff
+- `fix`：执行单条或全部高确定性自动修复并重跑校验
+- `undo`：撤销最近一次修复备份
 
 ### 运行测试
 
