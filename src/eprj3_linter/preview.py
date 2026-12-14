@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import shutil
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,11 +93,35 @@ def _build_render_js(kind: str, doc_uuid: str = "") -> str:
     return (
         f"{wait_list_js}"
         f"const tabId = await eda.dmt_EditorControl.openDocument({target_expr});"
+        # 等待文档数据加载完成，否则画布可能还没挂载图元
+        "try { await eda.dmt_EditorControl.waitForDocumentReady(tabId, 15000); } catch (e) {}"
+        # headless 下新建的标签页不会渲染画布内容，必须激活后才真正绘制
+        "try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}"
+        "await new Promise(r => setTimeout(r, 1000));"
+        # 缩放到所有图元（适应全部），保证截图区域包含内容而不是空白画布
+        "try { await eda.dmt_EditorControl.zoomToAllPrimitives(tabId); } catch (e) {}"
+        "await new Promise(r => setTimeout(r, 1000));"
+        "async function isBlank(b) {"
+        "  try {"
+        "    const bmp = await createImageBitmap(b);"
+        "    const cv = new OffscreenCanvas(bmp.width, bmp.height);"
+        "    const ctx = cv.getContext('2d');"
+        "    ctx.drawImage(bmp, 0, 0);"
+        "    const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;"
+        "    let nonwhite = 0;"
+        "    for (let i = 0; i < d.length; i += 4) {"
+        "      if (d[i] < 245 || d[i + 1] < 245 || d[i + 2] < 245) { nonwhite++; if (nonwhite > 50) break; }"
+        "    }"
+        "    return nonwhite <= 50;"
+        "  } catch (e) { return false; }"
+        "}"
         "let blob = null;"
         "for (let attempt = 0; attempt < 15; attempt++) {"
         "  blob = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tabId);"
-        "  if (blob && blob.size > 0) break;"
-        "  await new Promise(r => setTimeout(r, 300));"
+        "  if (blob && blob.size > 0 && !(await isBlank(blob))) break;"
+        "  try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}"
+        "  try { await eda.dmt_EditorControl.zoomToAllPrimitives(tabId); } catch (e) {}"
+        "  await new Promise(r => setTimeout(r, 600));"
         "}"
         "if (!blob || blob.size === 0) { return { ok: false, error: 'getCurrentRenderedAreaImage returned empty' }; }"
         "const buf = await blob.arrayBuffer();"
@@ -159,18 +185,35 @@ def export_preview_image(
                 cached=True,
             )
 
+        # lceda-pro 打开工程时与磁盘双向同步，可能重写工程文件；
+        # 预览导出在临时副本上进行，避免改动用户工程。
+        tmp_root = Path(tempfile.mkdtemp(prefix="eprj3_preview_"))
+        work_dir = tmp_root / proj_dir.name
+        try:
+            shutil.copytree(
+                proj_dir,
+                work_dir,
+                ignore=shutil.ignore_patterns(PREVIEW_CACHE_DIR, ".eprj3_linter_backups"),
+            )
+            work_eprj3 = work_dir / eprj3_file.name
+        except Exception as exc:  # noqa: BLE001
+            shutil.rmtree(tmp_root, ignore_errors=True)
+            return PreviewResult(ok=False, available=True, kind=kind, error=f"复制工程副本失败: {exc}")
+
         open_resp = _run_lceda_json(
             exe,
-            ["open", "--path", eprj3_file.as_posix(), "--headless", "true"],
+            ["open", "--path", work_eprj3.as_posix(), "--headless", "true"],
             timeout_sec=min(timeout_sec, 60),
         )
         if not open_resp.get("ok"):
+            shutil.rmtree(tmp_root, ignore_errors=True)
             err = open_resp.get("error")
             msg = err.get("message") if isinstance(err, dict) else str(err or "open 失败")
             return PreviewResult(ok=False, available=True, kind=kind, error=msg)
 
         session_id = (open_resp.get("value") or {}).get("sessionId")
         if not session_id:
+            shutil.rmtree(tmp_root, ignore_errors=True)
             return PreviewResult(
                 ok=False,
                 available=True,
@@ -221,3 +264,4 @@ def export_preview_image(
                 ["session", "close", "--session", str(session_id), "--destroy", "true"],
                 timeout_sec=15,
             )
+            shutil.rmtree(tmp_root, ignore_errors=True)

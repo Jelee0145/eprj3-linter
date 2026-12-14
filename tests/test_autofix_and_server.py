@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -274,6 +275,28 @@ class AutofixAndServerTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    @unittest.skipUnless(
+        os.environ.get("EPRJ3_RUN_LCEDA_TESTS") == "1",
+        "设置 EPRJ3_RUN_LCEDA_TESTS=1 后运行 lceda-pro 无头预览图集成校验",
+    )
+    def test_lceda_preview_export_real_cli(self) -> None:
+        from eprj3_linter.lceda_cli import find_lceda_cli
+        from eprj3_linter.preview import export_preview_image
+
+        if find_lceda_cli() is None:
+            self.skipTest("未找到 lceda-pro 可执行文件")
+
+        with tempfile.TemporaryDirectory() as td:
+            proj_dir = Path(td) / "proj"
+            shutil.copytree(CASES_DIR / "05_typec_555_breathing_led_clean", proj_dir)
+            for kind in ("sch", "pcb"):
+                res = export_preview_image(proj_dir, kind)
+                self.assertTrue(res.ok, f"{kind}: {res.error}")
+                self.assertIsNotNone(res.image_path)
+                data = Path(res.image_path).read_bytes()
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"), f"{kind} 不是有效 PNG")
+                self.assertGreater(len(data), 2000, f"{kind} 预览图疑似空白")
 
 
 if __name__ == "__main__":
