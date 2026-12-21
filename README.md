@@ -1,6 +1,8 @@
 # eprj3-linter
 
-面向 **嘉立创 EDA 专业版 (JLCEDA Pro / EasyEDA Pro)** `.eprj3` 工程的规则驱动审图（Linter）工具（嘉立创 EDA AI 生态热身赛 Python 实现）。
+面向 **嘉立创 EDA 专业版 (JLCEDA Pro / EasyEDA Pro)** `.eprj3` 工程的规则驱动审图（Linter）工具（Python 实现）。
+
+#嘉立创EDA AI生态热身赛
 
 ---
 
@@ -48,10 +50,12 @@ eprj3-linter/
 ├── rules/
 │   └── rules_catalog.md          # 规则目录与判定标准说明
 ├── cases/
-│   ├── 01_typec_wrong_cc_resistance/      # 反例：Type-C CC2 下拉电阻阻值错误 (10k)
-│   ├── 02_pcb_silk_and_width_violations/  # 反例：丝印压焊盘 + 4mil 细线 + 3mil 间距不足
-│   ├── 03_power_pin_floating/             # 反例：LDO VIN 电源引脚/焊盘悬空
-│   └── 04_clean_reference_board/          # 正例：符合规范的参考工程（0 错误 0 警告）
+│   ├── 01_typec_wrong_cc_resistance/         # 反例：Type-C CC2 下拉电阻阻值错误 (10k)
+│   ├── 02_pcb_silk_and_width_violations/     # 反例：丝印压焊盘 + 4mil 细线 + 3mil 间距不足
+│   ├── 03_power_pin_floating/                # 反例：LDO VIN 电源引脚/焊盘悬空
+│   ├── 04_clean_reference_board/             # 正例：符合规范的参考工程（0 错误 0 警告）
+│   ├── 05_typec_555_breathing_led_clean/     # 正例：Type-C 供电 NE555 呼吸灯小板（0 错误 0 警告）
+│   └── 06_typec_555_breathing_led_defective/ # 反例：Type-C 供电 NE555 呼吸灯小板（3 类典型缺陷）
 ├── tests/
 │   ├── test_parser.py
 │   ├── test_rules.py
@@ -79,6 +83,19 @@ eprj3-linter cases/01_typec_wrong_cc_resistance
 # 方式二：免安装直接运行
 PYTHONPATH=src python -m eprj3_linter cases/01_typec_wrong_cc_resistance
 ```
+
+### 测试案例与预期结果
+
+仓库内置 6 个可独立运行的 `.eprj3` 测试案例（覆盖正例与反例）：
+
+| 案例目录 | 类型 | 预期结果 | 退出码 |
+| --- | --- | --- | --- |
+| `cases/01_typec_wrong_cc_resistance` | 反例 | 仅触发 `SCH-CC-001`（CC2 下拉电阻 10k 错误） | `1` |
+| `cases/02_pcb_silk_and_width_violations` | 反例 | 触发 `PCB-SILK-001` 与 `PCB-TRACE-001`（丝印压焊盘、线宽/间距不足） | `1` |
+| `cases/03_power_pin_floating` | 反例 | 仅触发 `SCH-PWR-001`（LDO VIN 电源引脚/焊盘悬空） | `1` |
+| `cases/04_clean_reference_board` | 正例 | `--fail-on warning` 下 `0` 错误 `0` 警告 | `0` |
+| `cases/05_typec_555_breathing_led_clean` | 正例 | `0` 错误 `0` 警告 | `0` |
+| `cases/06_typec_555_breathing_led_defective` | 反例 | `3` 错误 `1` 警告（`SCH-CC-001`、`PCB-TRACE-001` ×2、`PCB-SILK-001`） | `1` |
 
 ### 常用命令示例
 
