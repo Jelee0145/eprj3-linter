@@ -131,6 +131,8 @@ PYTHONPATH=src python -m eprj3_linter mcp
 - `fix`：执行单条或全部高确定性自动修复并重跑校验
 - `undo`：撤销最近一次修复备份
 
+多模型 MCP 兼容性实测（Claude Code + DeepSeek / GPT / Gemini）：见 [MCP_COMPATIBILITY.md](MCP_COMPATIBILITY.md)。
+
 ### 运行测试
 
 ```bash
