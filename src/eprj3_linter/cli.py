@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -11,6 +12,13 @@ from eprj3_linter.lceda_cli import check_doctor, find_lceda_cli, validate_projec
 from eprj3_linter.models import LintConfig, LintReport, Severity
 from eprj3_linter.parser import load_project
 from eprj3_linter.rules.engine import LinterEngine, default_rules
+
+
+def _positive_mil(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("阈值必须为有限正数")
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -47,13 +55,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--min-width-mil",
-        type=float,
+        type=_positive_mil,
         default=6.0,
         help="PCB 最小线宽阈值（单位 mil，默认 6.0）",
     )
     parser.add_argument(
         "--min-clearance-mil",
-        type=float,
+        type=_positive_mil,
         default=6.0,
         help="PCB 最小安全间距阈值（单位 mil，默认 6.0）",
     )
@@ -134,8 +142,8 @@ def _run_serve(argv: list[str]) -> int:
     p.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     p.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
     p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
-    p.add_argument("--min-width-mil", type=float, default=6.0)
-    p.add_argument("--min-clearance-mil", type=float, default=6.0)
+    p.add_argument("--min-width-mil", type=_positive_mil, default=6.0)
+    p.add_argument("--min-clearance-mil", type=_positive_mil, default=6.0)
     args = p.parse_args(argv)
     cfg = LintConfig(
         min_trace_width_mil=args.min_width_mil,

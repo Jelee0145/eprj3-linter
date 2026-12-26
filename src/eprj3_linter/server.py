@@ -168,10 +168,6 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     .preview-slot-title { font-size: 12px; color: var(--muted); font-weight: 600; }
     .preview-slot img { max-width: 100%; border-radius: 4px; background: #fff; }
     .preview-msg { font-size: 12px; color: var(--muted); }
-      border-radius: 8px;
-      color: var(--ok);
-      font-size: 15px;
-    }
     .toast {
       position: fixed;
       right: 20px;
@@ -223,7 +219,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       const el = document.getElementById('toast');
       el.textContent = msg;
       el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 3000);
+      clearTimeout(showToast.timer);
+      showToast.timer = setTimeout(() => { el.style.display = 'none'; }, 3000);
     }
 
     function escapeHtml(str) {
@@ -243,50 +240,75 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       }).join('') + '</div>';
     }
 
-    async function loadReport() {
-      const res = await fetch('/api/report');
-      const data = await res.json();
-      renderReport(data);
+    let busy = false;
+    async function requestReport(url, options, successMessage) {
+      if (busy) return;
+      busy = true;
+      const buttons = document.querySelectorAll('.actions button, #issues-container button');
+      const previous = Array.from(buttons, button => button.disabled);
+      buttons.forEach(button => { button.disabled = true; });
+      let updated = false;
+      try {
+        const res = await fetch(url, options);
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
+        renderReport(successMessage ? data.report : data);
+        updated = true;
+        if (successMessage) {
+          loadPreviews();
+          showToast(successMessage(data));
+        }
+      } catch (err) {
+        showToast('操作失败，请重新校验。' + err.message);
+      } finally {
+        busy = false;
+        if (!updated) buttons.forEach((button, i) => { button.disabled = previous[i]; });
+        document.getElementById('btn-refresh').disabled = false;
+      }
     }
 
+    function loadReport() {
+      return requestReport('/api/report');
+    }
+
+    let previewVersion = 0;
     async function loadPreviewKind(kind, force = false) {
+      const version = previewVersion;
       const el = document.getElementById(`preview-${kind}`);
       if (!el) return;
       el.textContent = force ? '正在重新导出...' : '按需加载中...';
       try {
         const res = await fetch(`/api/preview?kind=${kind}${force ? '&force=1' : ''}`);
         const data = await res.json();
+        if (version !== previewVersion) return;
         if (data.ok && data.image_url) {
           el.innerHTML = `<img src="${data.image_url}" alt="${kind} preview" />`;
         } else {
           el.textContent = data.error || '暂无可用预览图';
         }
       } catch (err) {
+        if (version !== previewVersion) return;
         el.textContent = '预览加载失败（不影响审图与修复）';
       }
     }
 
     function loadPreviews(force = false) {
+      previewVersion++;
       loadPreviewKind('sch', force);
       loadPreviewKind('pcb', force);
     }
 
-    async function applyFix(target) {
-      const res = await fetch('/api/fix', {
+    function applyFix(target) {
+      return requestReport('/api/fix', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target })
-      });
-      const data = await res.json();
-      renderReport(data.report);
-      showToast(`已应用 ${data.applied} 项修复并自动重跑校验`);
+      }, data => `已应用 ${data.applied} 项修复并自动重跑校验`);
     }
 
-    async function undoFix() {
-      const res = await fetch('/api/undo', { method: 'POST' });
-      const data = await res.json();
-      renderReport(data.report);
-      showToast(`已撤销上次修复（恢复 ${data.restored} 个文件）`);
+    function undoFix() {
+      return requestReport('/api/undo', { method: 'POST' },
+        data => `已撤销上次修复（恢复 ${data.restored} 个文件）`);
     }
 
     function renderReport(data) {
@@ -367,6 +389,34 @@ def build_ui_report(project_path: str | Path, config: LintConfig | None = None) 
     return payload
 
 
+def _fix_body(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    body = dict(pairs)
+    if len(body) != len(pairs):
+        raise ValueError("请求字段不能重复")
+    return body
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"无效的 JSON 数值 {value}")
+
+
+class InvalidTarget(ValueError):
+    pass
+
+
+def apply_target(project_path: str | Path, cfg: LintConfig, target: Any) -> dict[str, Any]:
+    if target != "all" and (type(target) is not int or target < 0):
+        raise InvalidTarget("target 必须是 'all' 或非负整数索引")
+    project = load_project(project_path)
+    findings = LinterEngine().run(project, cfg).findings
+    if target != "all":
+        if target >= len(findings):
+            raise InvalidTarget(f"target 索引越界，当前仅有 {len(findings)} 条发现")
+        findings = [findings[target]]
+    plans = [plan for f in findings if (plan := compute_fix_plan(f, project, cfg)) is not None]
+    return apply_fix_plans(project.root_dir, plans)
+
+
 def create_app_server(
     project_path: str | Path,
     *,
@@ -405,8 +455,13 @@ def create_app_server(
                 self._send_html(_INDEX_HTML)
                 return
             if parsed.path == "/api/report":
-                with lock:
-                    self._send_json(build_ui_report(target, cfg))
+                try:
+                    with lock:
+                        report = build_ui_report(target, cfg)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._send_json(report)
                 return
             if parsed.path == "/api/preview":
                 qs = parse_qs(parsed.query)
@@ -435,29 +490,36 @@ def create_app_server(
             self._send_json({"error": "Not Found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw_body = self.rfile.read(length) if length > 0 else b"{}"
+            origin = self.headers.get("Origin")
+            if origin is not None and origin != f"http://{self.headers.get('Host')}":
+                self._send_json({"error": "拒绝跨来源写请求"}, HTTPStatus.FORBIDDEN)
+                return
             try:
-                req = json.loads(raw_body.decode("utf-8"))
-            except json.JSONDecodeError:
-                req = {}
+                self._handle_write()
+            except InvalidTarget as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
+        def _handle_write(self) -> None:
             if self.path == "/api/fix":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 65536:
+                        raise ValueError
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        raise ValueError
+                    req = json.loads(
+                        raw.decode("utf-8"), object_pairs_hook=_fix_body, parse_constant=_invalid_constant
+                    )
+                except (ValueError, RecursionError):
+                    self._send_json({"error": "请提供 1 至 65536 字节的有效 JSON 正文，字段不能重复"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not isinstance(req, dict) or "target" not in req:
+                    raise InvalidTarget("请提供包含 target 的 JSON 对象")
                 with lock:
-                    project = load_project(target)
-                    report = LinterEngine().run(project, cfg)
-                    target_sel = req.get("target", "all")
-                    plans = []
-                    if target_sel == "all":
-                        for f in report.findings:
-                            p = compute_fix_plan(f, project, cfg)
-                            if p is not None:
-                                plans.append(p)
-                    elif isinstance(target_sel, int) and 0 <= target_sel < len(report.findings):
-                        p = compute_fix_plan(report.findings[target_sel], project, cfg)
-                        if p is not None:
-                            plans.append(p)
-                    res = apply_fix_plans(project.root_dir, plans)
+                    res = apply_target(target, cfg, req["target"])
                     updated = build_ui_report(target, cfg)
                 self._send_json({"applied": res["applied"], "report": updated})
                 return

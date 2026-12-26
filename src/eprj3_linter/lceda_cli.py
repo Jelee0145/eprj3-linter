@@ -81,13 +81,18 @@ def _decode_cli_output(raw: bytes) -> str:
 
 
 def _run_lceda_json(cli_path: Path, args: list[str], timeout_sec: int = 30) -> dict[str, Any]:
-    proc = subprocess.run(
-        [str(cli_path), *args],
-        capture_output=True,
-        text=False,
-        timeout=timeout_sec,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [str(cli_path), *args],
+            capture_output=True,
+            text=False,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": {"code": "TIMEOUT", "message": f"lceda-pro {args[0]} 超时 ({timeout_sec}s)"}}
+    except OSError as exc:
+        return {"ok": False, "error": {"code": "OS_ERROR", "message": str(exc)}}
     stdout = _decode_cli_output(proc.stdout or b"").strip()
     stderr = _decode_cli_output(proc.stderr or b"").strip()
     # lceda-pro 正常返回单行 JSON；若包含前后置日志则提取最后一行 JSON
@@ -185,7 +190,7 @@ def export_netlist_with_cli(
     headless: bool = True,
     timeout_sec: int = 60,
 ) -> dict[str, Any]:
-    """通过 `lceda-pro` 打开 `.eprj3` 工程并导出网表与 BOM（需要桌面桥接可用）。
+    """通过 `lceda-pro` 探测网表与 BOM 是否可用，当前未实现文件落盘（需要桌面桥接可用）。
 
     当客户端处于未启动或无图形环境限制时，返回包含错误信息的字典并确保清理会话。
     """
@@ -211,7 +216,7 @@ def export_netlist_with_cli(
 
     open_resp = _run_lceda_json(exe, open_args, timeout_sec=timeout_sec)
     if not open_resp.get("ok"):
-        return {"ok": False, "stage": "open", "response": open_resp}
+        return {"ok": False, "stage": "open", "error": "打开工程失败，未导出网表/BOM", "response": open_resp}
 
     session_id = (open_resp.get("value") or {}).get("sessionId")
     if not session_id:
@@ -228,7 +233,15 @@ def export_netlist_with_cli(
             ["invoke", "--session", str(session_id), "--code", js_code],
             timeout_sec=timeout_sec,
         )
-        return {"ok": bool(inv_resp.get("ok")), "sessionId": session_id, "invoke": inv_resp}
+        value = inv_resp.get("value") or {}
+        if not inv_resp.get("ok"):
+            reason = f"网表/BOM 调用失败，未导出文件 ({inv_resp.get('error')})"
+        elif not isinstance(value, dict) or not value.get("hasNetlist") or not value.get("hasBom"):
+            reason = "未获取网表或 BOM，无法导出文件"
+        else:
+            # invoke 只返回两个布尔值，目录中已有的文件不能作为本次导出的凭据。
+            reason = "已获取网表和 BOM，但当前接口未实现文件写入，未产生导出文件"
+        return {"ok": False, "error": reason, "sessionId": session_id, "invoke": inv_resp}
     finally:
         _run_lceda_json(
             exe,

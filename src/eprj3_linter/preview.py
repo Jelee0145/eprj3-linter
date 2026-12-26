@@ -107,23 +107,27 @@ def _build_render_js(kind: str, doc_uuid: str = "") -> str:
         "    const cv = new OffscreenCanvas(bmp.width, bmp.height);"
         "    const ctx = cv.getContext('2d');"
         "    ctx.drawImage(bmp, 0, 0);"
-        "    const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;"
-        "    let nonwhite = 0;"
+        "    bmp.close();"
+        "    const d = ctx.getImageData(0, 0, cv.width, cv.height).data;"
+        "    let nonwhite = 0, varied = false;"
         "    for (let i = 0; i < d.length; i += 4) {"
-        "      if (d[i] < 245 || d[i + 1] < 245 || d[i + 2] < 245) { nonwhite++; if (nonwhite > 50) break; }"
+        "      if (d[i + 3] && (d[i] < 245 || d[i + 1] < 245 || d[i + 2] < 245)) nonwhite++;"
+        "      if (d[i] !== d[0] || d[i+1] !== d[1] || d[i+2] !== d[2] || d[i+3] !== d[3]) varied = true;"
+        "      if (varied && nonwhite > 50) return false;"
         "    }"
-        "    return nonwhite <= 50;"
-        "  } catch (e) { return false; }"
+        "    return true;"
+        "  } catch (e) { return true; }"
         "}"
         "let blob = null;"
         "for (let attempt = 0; attempt < 15; attempt++) {"
         "  blob = await eda.dmt_EditorControl.getCurrentRenderedAreaImage(tabId);"
         "  if (blob && blob.size > 0 && !(await isBlank(blob))) break;"
+        "  blob = null;"
         "  try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (e) {}"
         "  try { await eda.dmt_EditorControl.zoomToAllPrimitives(tabId); } catch (e) {}"
         "  await new Promise(r => setTimeout(r, 600));"
         "}"
-        "if (!blob || blob.size === 0) { return { ok: false, error: 'getCurrentRenderedAreaImage returned empty' }; }"
+        "if (!blob || blob.size === 0) { return { ok: false, error: 'getCurrentRenderedAreaImage returned empty, blank or unreadable image' }; }"
         "const buf = await blob.arrayBuffer();"
         "const bytes = new Uint8Array(buf);"
         "let bin = '';"
@@ -188,6 +192,7 @@ def export_preview_image(
         # lceda-pro 打开工程时与磁盘双向同步，可能重写工程文件；
         # 预览导出在临时副本上进行，避免改动用户工程。
         tmp_root = Path(tempfile.mkdtemp(prefix="eprj3_preview_"))
+        session_id = None
         work_dir = tmp_root / proj_dir.name
         try:
             shutil.copytree(
@@ -196,32 +201,26 @@ def export_preview_image(
                 ignore=shutil.ignore_patterns(PREVIEW_CACHE_DIR, ".eprj3_linter_backups"),
             )
             work_eprj3 = work_dir / eprj3_file.name
-        except Exception as exc:  # noqa: BLE001
-            shutil.rmtree(tmp_root, ignore_errors=True)
-            return PreviewResult(ok=False, available=True, kind=kind, error=f"复制工程副本失败: {exc}")
 
-        open_resp = _run_lceda_json(
-            exe,
-            ["open", "--path", work_eprj3.as_posix(), "--headless", "true"],
-            timeout_sec=min(timeout_sec, 60),
-        )
-        if not open_resp.get("ok"):
-            shutil.rmtree(tmp_root, ignore_errors=True)
-            err = open_resp.get("error")
-            msg = err.get("message") if isinstance(err, dict) else str(err or "open 失败")
-            return PreviewResult(ok=False, available=True, kind=kind, error=msg)
-
-        session_id = (open_resp.get("value") or {}).get("sessionId")
-        if not session_id:
-            shutil.rmtree(tmp_root, ignore_errors=True)
-            return PreviewResult(
-                ok=False,
-                available=True,
-                kind=kind,
-                error="lceda-pro open 未返回 sessionId",
+            open_resp = _run_lceda_json(
+                exe,
+                ["open", "--path", work_eprj3.as_posix(), "--headless", "true"],
+                timeout_sec=min(timeout_sec, 60),
             )
+            if not open_resp.get("ok"):
+                err = open_resp.get("error")
+                msg = err.get("message") if isinstance(err, dict) else str(err or "open 失败")
+                return PreviewResult(ok=False, available=True, kind=kind, error=msg)
 
-        try:
+            session_id = (open_resp.get("value") or {}).get("sessionId")
+            if not session_id:
+                return PreviewResult(
+                    ok=False,
+                    available=True,
+                    kind=kind,
+                    error="lceda-pro open 未返回 sessionId",
+                )
+
             from eprj3_linter.parser import parse_record_stream
 
             doc_head, _, _ = parse_record_stream(target_doc)
@@ -238,7 +237,7 @@ def export_preview_image(
 
             val = inv_resp.get("value") or {}
             b64 = val.get("base64")
-            if not b64:
+            if val.get("ok") is False or not b64:
                 return PreviewResult(
                     ok=False,
                     available=True,
@@ -246,7 +245,9 @@ def export_preview_image(
                     error=str(val.get("error") or "未返回图像 base64 数据"),
                 )
 
-            png_bytes = base64.b64decode(b64)
+            png_bytes = base64.b64decode(b64, validate=True)
+            if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError("预览输出不是 PNG 图像")
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_bytes(png_bytes)
             return PreviewResult(
@@ -259,9 +260,12 @@ def export_preview_image(
         except Exception as exc:  # noqa: BLE001
             return PreviewResult(ok=False, available=True, kind=kind, error=str(exc))
         finally:
-            _run_lceda_json(
-                exe,
-                ["session", "close", "--session", str(session_id), "--destroy", "true"],
-                timeout_sec=15,
-            )
-            shutil.rmtree(tmp_root, ignore_errors=True)
+            try:
+                if session_id:
+                    _run_lceda_json(
+                        exe,
+                        ["session", "close", "--session", str(session_id), "--destroy", "true"],
+                        timeout_sec=15,
+                    )
+            finally:
+                shutil.rmtree(tmp_root, ignore_errors=True)
