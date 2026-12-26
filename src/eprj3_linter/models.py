@@ -105,6 +105,7 @@ class SchPin:
     no_connect: bool = False
     attrs: dict[str, str] = field(default_factory=dict)
     line_no: int = 0
+    parent_component_id: str = ""
 
     def tip_xy(self) -> tuple[float, float]:
         """返回引脚连线端（外端）的原理图坐标（0.01 inch）。
@@ -357,6 +358,8 @@ class Eprj3Project:
     schematics: list[SchDocument] = field(default_factory=list)
     pcbs: list[PcbDocument] = field(default_factory=list)
     parse_issues: list[ParseIssue] = field(default_factory=list)
+    # 汇总格式问题与还原完整性提示，保留 parse_issues 的原有格式诊断语义。
+    parse_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

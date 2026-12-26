@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +51,9 @@ def _as_float(value: Any, default: float = 0.0) -> float:
     if value is None:
         return default
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -59,7 +62,7 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -79,6 +82,15 @@ def _parse_keyed_id(raw_id: Any) -> list[Any] | None:
 def parse_record_stream(
     file_path: Path,
 ) -> tuple[DocHead | None, list[RawRecord], list[ParseIssue]]:
+    """按文档隔离合并记录，返回主文档头、有效记录及格式问题。"""
+    return _read_stream(file_path, {})
+
+
+_Library = dict[tuple[str, str], list[RawRecord]]
+_LIB_SUFFIX = {".esym": "SYMBOL", ".efoo": "FOOTPRINT"}
+
+
+def _read_stream(file_path: Path, library: _Library) -> tuple[DocHead | None, list[RawRecord], list[ParseIssue]]:
     """解析单个 `.esch2` / `.epcb2` / `.esym` 逐行 JSON 流文件。
 
     格式规范：
@@ -87,7 +99,7 @@ def parse_record_stream(
     - 同 `(type, id)` 遵循最终一致性：取 `ticket` 更大者；`ticket` 相同时取 `client` 更小者
     """
     issues: list[ParseIssue] = []
-    doc_deleted = False
+    deleted: set[int] = set()
 
     # 按 DOCHEAD 划分子文档作用域：内嵌 SYMBOL / FOOTPRINT / DEVICE / BLOB 与主文档 (SCH_PAGE / PCB) 隔离
     # scopes[scope_idx] = (doc_head, merged_dict, anonymous_list)
@@ -100,7 +112,10 @@ def parse_record_stream(
     ] = [(None, {}, [])]
     current_scope = 0
 
-    text = file_path.read_text(encoding="utf-8-sig")
+    try:
+        text = file_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        return None, [], [ParseIssue(str(file_path), 1, f"文档读取失败: {exc}")]
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -154,12 +169,14 @@ def parse_record_stream(
 
         ticket = _as_int(header.get("ticket"), 0)
         rec_id_raw = header.get("id")
+        if isinstance(rec_id_raw, list):
+            rec_id_raw = json.dumps(rec_id_raw, ensure_ascii=False, separators=(",", ":"))
         rec_id = str(rec_id_raw) if rec_id_raw is not None else None
         cur_doc_head, merged, anonymous_records = scopes[current_scope]
         header_client = str(header.get("client") or (cur_doc_head.client if cur_doc_head else ""))
 
         if rec_type == "DELETE_DOC":
-            doc_deleted = True
+            deleted.add(current_scope)
             continue
 
         try:
@@ -186,14 +203,14 @@ def parse_record_stream(
                 continue
             new_doc_head = DocHead(
                 doc_type=str(payload.get("docType", "")),
-                uuid=str(payload.get("uuid", "")),
+                uuid=str(payload.get("uuid") or payload.get("id") or rec_id or ""),
                 client=str(payload.get("client", "")),
                 ticket=_as_int(payload.get("ticket"), ticket),
                 update_time=payload.get("updateTime"),
                 version=payload.get("version"),
                 edit_version=payload.get("editVersion"),
             )
-            if cur_doc_head is None and not merged and not anonymous_records:
+            if cur_doc_head is None and not merged and not anonymous_records and current_scope not in deleted:
                 scopes[current_scope] = (new_doc_head, merged, anonymous_records)
             else:
                 scopes.append((new_doc_head, {}, []))
@@ -240,24 +257,31 @@ def parse_record_stream(
                 merged[key] = (ticket, header_client, is_deleted, record)
 
     # 选取主文档作用域：优先 SCH_PAGE / PCB / SHEET，否则取最后一个带 DOCHEAD 的作用域
-    main_idx = 0
+    def records_at(idx: int) -> list[RawRecord]:
+        if idx in deleted:
+            return []
+        _, entries, anonymous = scopes[idx]
+        rows = [entry[3] for entry in entries.values() if entry[3] is not None]
+        return sorted(rows + anonymous, key=lambda row: row.line_no)
+
+    main_idx: int | None = None
+    suffix_kind = _LIB_SUFFIX.get(file_path.suffix.lower())
     for idx, (dh, _, _) in enumerate(scopes):
-        if dh is not None and dh.doc_type.upper() in {"SCH_PAGE", "PCB", "SHEET"}:
+        kind = dh.doc_type.upper() if dh else suffix_kind
+        if kind in {"SCH_PAGE", "PCB", "SHEET"}:
             main_idx = idx
-    if main_idx == 0:
-        for idx, (dh, _, _) in enumerate(scopes):
-            if dh is not None:
-                main_idx = idx
-
-    main_doc_head, main_merged, main_anonymous = scopes[main_idx]
-
-    if doc_deleted:
-        return main_doc_head, [], issues
-
-    records = [entry[3] for entry in main_merged.values() if not entry[2] and entry[3] is not None]
-    records.extend(main_anonymous)
-    records.sort(key=lambda r: r.line_no)
-    return main_doc_head, records, issues
+        elif kind in {"SYMBOL", "FOOTPRINT", "DEVICE"} and idx not in deleted:
+            rows = records_at(idx)
+            if dh and dh.uuid:
+                library[kind, dh.uuid] = rows
+            if kind == suffix_kind:
+                library[kind, file_path.stem] = rows
+            for row in rows:
+                if row.record_type == "PART" and row.record_id:
+                    library.setdefault(("PART", row.record_id), rows)
+    if main_idx is None:
+        main_idx = len(scopes) - 1
+    return scopes[main_idx][0], records_at(main_idx), issues
 
 
 def _norm_sch_y(value: float, y_axis_direction: str | None) -> float:
@@ -279,11 +303,12 @@ def _build_sch_document(
     wires_by_id: dict[str, SchWireGroup] = {}
     wire_lines: list[SchWireSegment] = []
     attributes: list[SchAttribute] = []
+    canvas = next((r.payload for r in records if r.record_type == "CANVAS"), {})
 
     for rec in records:
         p = rec.payload
         rec_id = rec.record_id or ""
-        y_dir = p.get("yAxisDirection")
+        y_dir = p.get("yAxisDirection", canvas.get("yAxisDirection"))
 
         if rec.record_type == "META":
             if p.get("title"):
@@ -305,8 +330,8 @@ def _build_sch_document(
                 y=y,
                 x_mm=x * SCH_UNIT_TO_MM,
                 y_mm=y * SCH_UNIT_TO_MM,
-                rotation=_as_float(p.get("rotation")),
-                is_mirror=_as_bool(p.get("isMirror")),
+                rotation=_as_float(p.get("rotation", p.get("angle"))),
+                is_mirror=_as_bool(p.get("isMirror", p.get("mirror"))),
                 attrs=attrs_dict,
                 line_no=rec.line_no,
             )
@@ -322,7 +347,11 @@ def _build_sch_document(
                 x_mm=x * SCH_UNIT_TO_MM,
                 y_mm=y * SCH_UNIT_TO_MM,
                 length=_as_float(p.get("length"), 2.0),
-                rotation=_as_float(p.get("rotation")),
+                rotation=_norm_sch_y(_as_float(p.get("rotation")), y_dir),
+                parent_component_id=str(p.get("parentId") or p.get("componentId") or ""),
+                pin_number=str(p.get("pinNumber", p.get("num", ""))),
+                pin_name=str(p.get("pinName") or p.get("name") or ""),
+                pin_type=str(p.get("pinType") or ""),
                 line_no=rec.line_no,
             )
 
@@ -452,7 +481,6 @@ def _build_pcb_document(
     title = file_path.stem
     components_by_id: dict[str, PcbComponent] = {}
     pads_by_id: dict[str, PcbPad] = {}
-    pad_nets_override: dict[str, str] = {}
     vias: list[PcbVia] = []
     lines: list[PcbLine] = []
     texts: list[PcbText] = []
@@ -486,7 +514,7 @@ def _build_pcb_document(
                 layer_id=_as_int(p.get("layerId"), LAYER_TOP),
                 x_mil=_as_float(p.get("x")),
                 y_mil=_as_float(p.get("y")),
-                angle=_as_float(p.get("angle")),
+                angle=_as_float(p.get("angle", p.get("rotation"))),
                 attrs=attrs_dict,
                 line_no=rec.line_no,
             )
@@ -500,9 +528,10 @@ def _build_pcb_document(
                 id=rec_id,
                 layer_id=_as_int(p.get("layerId"), LAYER_TOP),
                 net_name=str(p.get("netName") or ""),
-                num=str(p.get("num") or ""),
-                center_x_mil=_as_float(p.get("centerX")),
-                center_y_mil=_as_float(p.get("centerY")),
+                num=str(p.get("num", "")),
+                parent_component_id=str(p.get("parentId") or p.get("componentId") or ""),
+                center_x_mil=_as_float(p.get("centerX", p.get("x"))),
+                center_y_mil=_as_float(p.get("centerY", p.get("y"))),
                 width_mil=w_mil,
                 height_mil=h_mil,
                 pad_type=pad_type,
@@ -512,11 +541,6 @@ def _build_pcb_document(
                 plated=_as_bool(p.get("plated"), True),
                 line_no=rec.line_no,
             )
-
-        elif rec.record_type == "PAD_NET":
-            pad_net_val = p.get("padNet")
-            if pad_net_val is not None:
-                pad_nets_override[rec_id] = str(pad_net_val)
 
         elif rec.record_type == "VIA":
             diameter = _as_float(p.get("diameter") or p.get("viaDiameter"), 24.0)
@@ -600,13 +624,13 @@ def _build_pcb_document(
                     )
                 )
 
-    # 通过复合 ID 前缀关联焊盘所属器件，并应用 PAD_NET 覆盖
-    comp_ids = sorted(components_by_id.keys(), key=len, reverse=True)
+    # 扁平图元保留原坐标，优先使用显式宿主，其次匹配最长的器件 ID。
+    comp_ids = sorted(components_by_id, key=len, reverse=True)
     for pad_id, pad in pads_by_id.items():
-        if not pad.net_name and pad_id in pad_nets_override:
-            pad.net_name = pad_nets_override[pad_id]
+        if pad.parent_component_id:
+            continue
         for cid in comp_ids:
-            if cid and pad_id.startswith(cid):
+            if cid and pad_id.startswith(cid) and not pad_id[len(cid):len(cid) + 1].isdigit():
                 pad.parent_component_id = cid
                 break
 
@@ -624,6 +648,198 @@ def _build_pcb_document(
     )
 
 
+def _references(values: dict[str, Any], kind: str) -> Iterator[str]:
+    """引用可能是 UUID、序列化的 DeviceName 对象或候选列表。"""
+    name = kind.lower()
+    for key in (name, name + "uuid", name + "id", name + "name", name + "s"):
+        value = values.get(key)
+        if isinstance(value, str) and value.startswith(("{", "[")):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                continue
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, dict):
+                item = item.get("uuid") or item.get("id")
+            if item:
+                yield str(item)
+
+
+def _definition(library: _Library, kind: str, comp: SchComponent | PcbComponent,
+                payload: dict[str, Any]) -> list[RawRecord]:
+    values = {k.lower(): v for k, v in {**payload, **comp.attrs}.items()}
+    for ref in _references(values, kind):
+        if (kind, ref) in library:
+            return library[kind, ref]
+    for ref in _references(values, "DEVICE"):
+        device = {}
+        for row in library.get(("DEVICE", ref), []):
+            p = row.payload
+            if row.record_type == "ATTR":
+                device[str(p.get("key")).lower()] = p.get("value")
+            else:
+                for source in (p, p.get("attributes"), p.get("attrs")):
+                    if isinstance(source, dict):
+                        device.update({k.lower(): v for k, v in source.items()})
+        for target in _references(device, kind):
+            if (kind, target) in library:
+                return library[kind, target]
+    if isinstance(comp, SchComponent) and comp.part_id:
+        return library.get((kind, comp.part_id)) or library.get(("PART", comp.part_id), [])
+    return []
+
+
+def _transform(comp: SchComponent | PcbComponent, p: dict[str, Any], rows: list[RawRecord],
+               x: float, y: float, angle: float) -> tuple[float, float, float, float, float]:
+    # 在库的局部坐标系减去画布原点，缩放、镜像、旋转，再平移到实例位置。
+    canvas = next((r.payload for r in rows if r.record_type == "CANVAS"), {})
+    x -= _as_float(canvas.get("originX"))
+    y -= _norm_sch_y(_as_float(canvas.get("originY")), canvas.get("yAxisDirection"))
+    scale = _as_float(p.get("scale"), 1.0)
+    sx, sy = _as_float(p.get("scaleX"), scale), _as_float(p.get("scaleY"), scale)
+    if isinstance(comp, SchComponent):
+        tx, ty, rotation = comp.x, comp.y, comp.rotation
+        mirror = comp.is_mirror
+        if p.get("yAxisDirection") == "up":
+            rotation = -rotation
+    else:
+        tx, ty, rotation = comp.x_mil, comp.y_mil, comp.angle
+        mirror = _as_bool(p.get("isMirror", p.get("mirror")))
+        if comp.layer_id == LAYER_BOTTOM:
+            sy = -sy
+    if mirror:
+        sx = -sx
+    x, y = x * sx, y * sy
+    rad = math.radians(rotation)
+    c, s = math.cos(rad), math.sin(rad)
+    tx += _as_float(p.get("offsetX"))
+    ty += _norm_sch_y(_as_float(p.get("offsetY")), p.get("yAxisDirection"))
+    a = math.radians(angle)
+    direction = math.degrees(math.atan2(sy * math.sin(a), sx * math.cos(a)))
+    return (tx + c * x - s * y, ty + s * x + c * y, (direction + rotation) % 360,
+            math.hypot(sx * math.cos(a), sy * math.sin(a)),
+            math.hypot(sx * math.sin(a), sy * math.cos(a)))
+
+
+def _instantiate(doc: SchDocument | PcbDocument, library: _Library) -> None:
+    canvas = next((r.payload for r in doc.raw_records if r.record_type == "CANVAS"), {})
+    payloads = {
+        r.record_id: {"yAxisDirection": canvas.get("yAxisDirection"), **r.payload}
+        for r in doc.raw_records if r.record_type == "COMPONENT"
+    }
+    if isinstance(doc, SchDocument):
+        flat = {(pin.parent_component_id, pin.pin_number) for pin in doc.pins if pin.pin_number}
+        ids = {pin.id for pin in doc.pins}
+        for comp in doc.components:
+            p = payloads.get(comp.id, {})
+            rows = _definition(library, "SYMBOL", comp, p)
+            if not rows:
+                continue
+            pins = _build_sch_document(doc.file_path, None, rows).pins
+            parts = {pin.part_id for pin in pins if pin.part_id}
+            for pin in pins:
+                if len(parts) > 1 and pin.part_id and pin.part_id != comp.part_id:
+                    continue
+                key = f"{comp.id}.{pin.id}"
+                if key in ids or comp.id + pin.id in ids or (comp.id, pin.pin_number) in flat:
+                    continue
+                x, y, angle, scale, _ = _transform(comp, p, rows, pin.x, pin.y, pin.rotation)
+                doc.pins.append(replace(
+                    pin, id=key, parent_component_id=comp.id, attrs=pin.attrs.copy(),
+                    x=x, y=y, x_mm=x * SCH_UNIT_TO_MM, y_mm=y * SCH_UNIT_TO_MM,
+                    rotation=angle, length=pin.length * scale, line_no=comp.line_no,
+                ))
+        return
+
+    flat = {(pad.parent_component_id, pad.num) for pad in doc.pads if pad.num}
+    ids = {pad.id for pad in doc.pads}
+    via_ids = {via.id for via in doc.vias}
+    for comp in doc.components:
+        p = payloads.get(comp.id, {})
+        rows = _definition(library, "FOOTPRINT", comp, p)
+        if not rows:
+            continue
+        footprint = _build_pcb_document(doc.file_path, None, rows)
+        # 部分 V3 工程用四段 PAD_NET 键给封装内的散热过孔分配网络。
+        for via in footprint.vias:
+            key = f"{comp.id}.{via.id}"
+            if key in via_ids or comp.id + via.id in via_ids:
+                continue
+            x, y, _, sx, _ = _transform(comp, p, rows, via.x_mil, via.y_mil, 0)
+            doc.vias.append(replace(
+                via, id=key, x_mil=x, y_mil=y, line_no=comp.line_no,
+                diameter_mil=via.diameter_mil * sx, hole_diameter_mil=via.hole_diameter_mil * sx,
+            ))
+        for pad in footprint.pads:
+            key = f"{comp.id}.{pad.id}"
+            if key in ids or comp.id + pad.id in ids or (comp.id, pad.num) in flat:
+                continue
+            x, y, angle, sx, sy = _transform(comp, p, rows, pad.center_x_mil, pad.center_y_mil, pad.angle)
+            layer = pad.layer_id
+            if comp.layer_id == LAYER_BOTTOM and layer in (LAYER_TOP, LAYER_BOTTOM):
+                layer = LAYER_BOTTOM if layer == LAYER_TOP else LAYER_TOP
+            doc.pads.append(replace(
+                pad, id=key, parent_component_id=comp.id, layer_id=layer, line_no=comp.line_no,
+                center_x_mil=x, center_y_mil=y, angle=angle, width_mil=pad.width_mil * sx,
+                height_mil=pad.height_mil * sy, hole_width_mil=pad.hole_width_mil * sx,
+                hole_height_mil=pad.hole_height_mil * sy,
+            ))
+
+
+def _apply_pad_nets(doc: PcbDocument) -> int:
+    """覆盖实例网络，返回未找到宿主或焊盘的非空网络记录数。"""
+    unmatched = 0
+    by_id: dict[str, PcbPad | PcbVia] = {pad.id: pad for pad in doc.pads}
+    by_id.update({via.id: via for via in doc.vias})
+    by_num: dict[tuple[str, str], list[PcbPad]] = {}
+    aliases = {c.designator: c.id for c in doc.components}
+    aliases.update({c.id: c.id for c in doc.components})
+    for pad in doc.pads:
+        by_num.setdefault((pad.parent_component_id, pad.num), []).append(pad)
+    for row in doc.raw_records:
+        if row.record_type != "PAD_NET":
+            continue
+        p = row.payload
+        net = p.get("padNet", p.get("netName", p.get("net")))
+        if net is None:
+            continue
+        key = row.record_id or ""
+        if key in by_id:
+            by_id[key].net_name = str(net)
+            continue
+        parts = _parse_keyed_id(key)
+        if not parts:
+            if key.startswith("(") and key.endswith(")"):
+                parts = [v.strip(" '\"") for v in key[1:-1].split(",")]
+            else:
+                parts = [str(p.get("componentId") or p.get("parentId") or p.get("designator") or ""),
+                         str(p.get("padNum", p.get("num", "")))]
+                for sep in (".", ":", "-", "_", "/"):
+                    owner, delim, number = key.rpartition(sep)
+                    if delim and owner in aliases:
+                        parts = [owner, number]
+                        break
+        if parts and parts[0] == "PAD_NET":
+            parts = parts[1:]
+        cid = aliases.get(str(parts[0])) if len(parts) >= 2 else None
+        if cid is None:
+            unmatched += bool(net)
+            continue
+        # V3 的四段键还包含封装内部 ID，同号焊盘可分别绑定。
+        local = str(parts[2]) if len(parts) > 2 else str(p.get("padId") or "")
+        if local:
+            exact = by_id.get(f"{cid}.{local}") or by_id.get(cid + local)
+            if exact:
+                exact.net_name = str(net)
+                continue
+        targets = by_num.get((cid, str(parts[1])), [])
+        if not targets and net:
+            unmatched += 1
+        for pad in targets:
+            pad.net_name = str(net)
+    return unmatched
+
+
 def _load_project_index(root_dir: Path, explicit_index: Path | None = None) -> tuple[ProjectIndex, list[ParseIssue]]:
     issues: list[ParseIssue] = []
     index_file = explicit_index
@@ -637,11 +853,12 @@ def _load_project_index(root_dir: Path, explicit_index: Path | None = None) -> t
                 index_file = candidates[0]
 
     if index_file is None or not index_file.is_file():
+        issues.append(ParseIssue(str(root_dir), 0, "缺失 .eprj3 工程索引"))
         return ProjectIndex(file_path=None, name=root_dir.name), issues
 
     try:
         raw = json.loads(index_file.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         issues.append(ParseIssue(file_path=str(index_file), line_no=1, message=f".eprj3 索引解析失败: {exc}"))
         return ProjectIndex(file_path=index_file, name=root_dir.name), issues
 
@@ -649,7 +866,14 @@ def _load_project_index(root_dir: Path, explicit_index: Path | None = None) -> t
         issues.append(ParseIssue(file_path=str(index_file), line_no=1, message=".eprj3 索引根节点不是 JSON 对象"))
         return ProjectIndex(file_path=index_file, name=root_dir.name), issues
 
-    profile = raw.get("profile") if isinstance(raw.get("profile"), dict) else {}
+    profile = raw.get("profile", {})
+    if not isinstance(profile, dict):
+        issues.append(ParseIssue(str(index_file), 1, "工程索引 profile 不是对象"))
+        profile = {}
+    for key in ("boards", "schematics", "sheets", "pcbs", "panels"):
+        if key in profile and not isinstance(profile[key], dict):
+            issues.append(ParseIssue(str(index_file), 1, f"工程索引 profile.{key} 不是对象"))
+            profile = {**profile, key: {}}
     return (
         ProjectIndex(
             file_path=index_file,
@@ -684,36 +908,61 @@ def load_project(target_path: str | Path) -> Eprj3Project:
     schematics: list[SchDocument] = []
     pcbs: list[PcbDocument] = []
 
-    sch_dir = root_dir / "sch"
-    if sch_dir.is_dir():
-        sch_files = sorted(
-            p
-            for p in sch_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() in {".esch2", ".esym"}
-        )
-        for sch_file in sch_files:
-            doc_head, records, file_issues = parse_record_stream(sch_file)
-            issues.extend(file_issues)
-            schematics.append(_build_sch_document(sch_file, doc_head, records))
+    library: _Library = {}
+    documents: list[tuple[SchDocument | PcbDocument, _Library]] = []
+    for source in sorted(root_dir.rglob("*")):
+        suffix = source.suffix.lower()
+        folder = source.relative_to(root_dir).parts[0].lower()
+        is_sch = folder == "sch" and suffix == ".esch2"
+        is_pcb = folder == "pcb" and suffix == ".epcb2"
+        if not (is_sch or is_pcb or suffix in _LIB_SUFFIX) or not source.is_file():
+            continue
+        local: _Library = {}
+        head, records, file_issues = _read_stream(source, local)
+        issues.extend(file_issues)
+        library.update(local)
+        # 仿真文件也可使用 .esch2 后缀，和库文件一样不构成实际原理图页。
+        if suffix in _LIB_SUFFIX or (head and head.doc_type.upper() == "SIMULATION"):
+            continue
+        if head and head.doc_type.upper() not in ({"SCH_PAGE", "SHEET"} if is_sch else {"PCB"}):
+            issues.append(ParseIssue(str(source), 1, "未找到有效主文档"))
+            continue
+        if is_sch:
+            page = _build_sch_document(source, head, records)
+            schematics.append(page)
+            documents.append((page, local))
+        else:
+            board = _build_pcb_document(source, head, records)
+            pcbs.append(board)
+            documents.append((board, local))
 
-    pcb_dir = root_dir / "pcb"
-    if pcb_dir.is_dir():
-        pcb_files = sorted(
-            p
-            for p in pcb_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() == ".epcb2"
-        )
-        for pcb_file in pcb_files:
-            doc_head, records, file_issues = parse_record_stream(pcb_file)
-            issues.extend(file_issues)
-            pcbs.append(_build_pcb_document(pcb_file, doc_head, records))
-
+    warnings: list[str] = []
+    if not documents:
+        issues.append(ParseIssue(str(root_dir), 0, "空工程：没有原理图或 PCB 主文档"))
+    for doc, local in documents:
+        # 主文档内嵌的版本优先于其他页及独立库的同名定义。
+        _instantiate(doc, library | local)
+        if isinstance(doc, SchDocument):
+            empty = not (doc.components or doc.pins or any(w.segments for w in doc.wires))
+            if doc.components and not doc.pins:
+                warnings.append(f"{doc.file_path} 有 {len(doc.components)} 个元件，但未还原任何引脚")
+        else:
+            unmatched = _apply_pad_nets(doc)
+            if unmatched:
+                warnings.append(f"{doc.file_path} 有 {unmatched} 条 PAD_NET 未匹配到器件焊盘或过孔")
+            empty = not (doc.components or doc.pads or doc.vias or doc.lines or doc.texts)
+            if doc.components and not doc.pads:
+                warnings.append(f"{doc.file_path} 有 {len(doc.components)} 个元件，但未还原任何焊盘")
+        if empty:
+            issues.append(ParseIssue(str(doc.file_path), 0, "主文档有效对象为零"))
+    warnings.extend(f"{i.file_path}:{i.line_no} {i.message}" for i in issues)
     return Eprj3Project(
         root_dir=root_dir,
         index=index,
         schematics=schematics,
         pcbs=pcbs,
         parse_issues=issues,
+        parse_warnings=warnings,
     )
 
 
