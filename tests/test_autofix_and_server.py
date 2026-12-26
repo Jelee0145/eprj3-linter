@@ -10,9 +10,21 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from codecs import BOM_UTF8
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
-from eprj3_linter.autofix import apply_fix_plans, compute_fix_plan, undo_last_fix
+from eprj3_linter.autofix import (
+    BACKUP_DIR_NAME,
+    FixPlan,
+    apply_fix_plans,
+    compute_fix_plan,
+    create_backup,
+    list_backups,
+    undo_last_fix,
+)
 from eprj3_linter.mcp_server import handle_mcp_request, run_mcp_stdio
 from eprj3_linter.models import LintConfig
 from eprj3_linter.parser import load_project
@@ -20,6 +32,171 @@ from eprj3_linter.rules.engine import LinterEngine
 from eprj3_linter.server import create_app_server
 
 CASES_DIR = Path(__file__).resolve().parents[1] / "cases"
+
+
+class FixTransactionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "A"
+        self.root.mkdir()
+        self.paths = [self.root / name for name in ("a", "b")]
+        self.plans = []
+        for path in self.paths:
+            path.write_bytes(b"old\n")
+            self.plans.append(FixPlan("test", str(path), 1, "", "old", "new", ""))
+
+    def contents(self) -> list[bytes]:
+        return [p.read_bytes() for p in self.paths]
+
+    def test_undo_copy_only_restores_copy(self) -> None:
+        result = apply_fix_plans(self.root, self.plans)
+        data = json.loads(Path(result["backup_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(set(data["files"]), {"a", "b"})
+        self.assertEqual(data["root_sha256"], sha256(self.root.as_posix().encode()).hexdigest())
+        copy = shutil.copytree(self.root, self.root.parent / "B")
+        self.assertEqual(undo_last_fix(copy)["restored"], 2)
+        self.assertEqual([(copy / p.name).read_bytes() for p in self.paths], [b"old\n"] * 2)
+        self.assertEqual(self.contents(), [b"new\n"] * 2)
+        self.assertEqual(len(list_backups(self.root)), 1)
+
+    def test_legacy_external_path_rejected_before_first_write(self) -> None:
+        folder = self.root / BACKUP_DIR_NAME
+        folder.mkdir()
+        manifest = folder / "backup_0001_1.json"
+        outside = self.root.parent / "external"
+        outside.write_bytes(b"safe")
+        files = {str(self.paths[0]): "restored", str(outside): "unsafe"}
+        manifest.write_text(json.dumps({"files": files}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "当前工程"):
+            undo_last_fix(self.root)
+        self.assertEqual(self.contents(), [b"old\n"] * 2)
+        self.assertEqual(outside.read_bytes(), b"safe")
+        del files[str(outside)]
+        manifest.write_text(json.dumps({"files": files}), encoding="utf-8")
+        self.assertEqual(undo_last_fix(self.root)["restored"], 1)
+        self.assertEqual(self.paths[0].read_bytes(), b"restored")
+
+    def test_manifest_traversal_rejected(self) -> None:
+        manifest = Path(apply_fix_plans(self.root, self.plans)["backup_file"])
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["files"]["../A/b"] = data["files"].pop("b")
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "越界"):
+            undo_last_fix(self.root)
+        self.assertEqual(self.contents(), [b"new\n"] * 2)
+
+    def test_apply_and_undo_rollback_partial_second_write(self) -> None:
+        write = Path.write_bytes
+        for undo in (False, True):
+            if undo:
+                apply_fix_plans(self.root, self.plans)
+            original = self.contents()
+            backups = list_backups(self.root)
+            writes = []
+
+            def fail_second(path, data):
+                writes.append(path)
+                if len(writes) == 2:
+                    write(path, data[:1])
+                    raise OSError("second write")
+                return write(path, data)
+
+            with patch.object(Path, "write_bytes", fail_second), self.assertRaisesRegex(OSError, "second write"):
+                if undo:
+                    undo_last_fix(self.root)
+                else:
+                    apply_fix_plans(self.root, self.plans)
+            self.assertEqual(writes[:2], self.paths)
+            self.assertEqual(self.contents(), original)
+            self.assertEqual(list_backups(self.root), backups)
+        self.assertEqual(undo_last_fix(self.root)["restored"], 2)
+
+    def test_stale_plan_aborts_batch(self) -> None:
+        self.paths[1].write_bytes(b"edited")
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            apply_fix_plans(self.root, self.plans)
+        self.assertEqual(self.contents(), [b"old\n", b"edited"])
+        self.assertFalse(list_backups(self.root))
+
+    def test_invalid_or_overlapping_plans_do_not_create_backups(self) -> None:
+        for line_no in (0, 2):
+            self.plans[1].line_no = line_no
+            with self.assertRaisesRegex(ValueError, "冲突"):
+                apply_fix_plans(self.root, self.plans)
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            apply_fix_plans(self.root, [self.plans[0]] * 2)
+        self.assertEqual(self.contents(), [b"old\n"] * 2)
+        self.assertFalse(list_backups(self.root))
+
+    def test_corrupt_snapshot_does_not_partially_restore(self) -> None:
+        manifest = Path(apply_fix_plans(self.root, self.plans)["backup_file"])
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["files"]["b"]["before_base64"] = ""
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "备份摘要"):
+            undo_last_fix(self.root)
+        self.assertEqual(self.contents(), [b"new\n"] * 2)
+        self.assertEqual(list_backups(self.root), [manifest])
+
+    def test_undo_refuses_later_edit(self) -> None:
+        apply_fix_plans(self.root, self.plans)
+        self.paths[1].write_bytes(b"edited")
+        with self.assertRaisesRegex(ValueError, "撤销冲突"):
+            undo_last_fix(self.root)
+        self.assertEqual(self.contents(), [b"new\n", b"edited"])
+        self.assertEqual(len(list_backups(self.root)), 1)
+
+    def test_byte_round_trip_and_multiple_edits(self) -> None:
+        path = self.paths[0]
+        raw = BOM_UTF8 + b"old\r\nuntouched\r\nlast"
+        path.write_bytes(raw)
+        plans = [self.plans[0], FixPlan("test", str(path), 3, "", "last", "done", "")]
+        self.assertEqual(apply_fix_plans(self.root, plans)["applied"], 2)
+        self.assertEqual(path.read_bytes(), BOM_UTF8 + b"new\r\nuntouched\r\ndone")
+        undo_last_fix(self.root)
+        self.assertEqual(sha256(path.read_bytes()).digest(), sha256(raw).digest())
+
+    def test_concurrent_backups_have_unique_names(self) -> None:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            snapshots = list(pool.map(lambda _: create_backup(self.root, self.paths), range(8)))
+        self.assertEqual(len({p.parent for p in snapshots}), 8)
+        self.assertCountEqual(list_backups(self.root), snapshots)
+
+    def test_rotated_long_silk_and_localized_cc(self) -> None:
+        shutil.copytree(CASES_DIR / "06_typec_555_breathing_led_defective", self.root, dirs_exist_ok=True)
+        cfg = LintConfig()
+        project = load_project(self.root)
+        finding = next(f for f in LinterEngine().run(project, cfg).findings if f.rule_id == "PCB-SILK-001")
+        path = Path(finding.file_path)
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        idx = finding.line_no - 1
+        header, payload = lines[idx].split("||", 1)
+        record = json.loads(payload.rstrip("|"))
+        record.update(angle=90, value="LONG_ROTATED_SILK", text="LONG_ROTATED_SILK")
+        lines[idx] = header + "||" + json.dumps(record) + "|"
+        path.write_bytes("\n".join(lines).encode())
+        project = load_project(self.root)
+        findings = LinterEngine().run(project, cfg).findings
+        self.assertTrue(any(f.rule_id == "SCH-CC-001" for f in findings))
+        self.assertTrue(any(f.rule_id == "PCB-SILK-001" and "LONG_ROTATED" in f.metadata["text"] for f in findings))
+        # 另一块无焊盘的 PCB 不应影响当前板的避让计算。
+        from dataclasses import replace
+
+        project.pcbs.append(replace(project.pcbs[0], file_path=self.root / "other.epcb2", pads=[]))
+        plans = []
+        for finding in findings:
+            finding.title = "Translated title"
+            plan = compute_fix_plan(finding, project, cfg)
+            self.assertIsNotNone(plan)
+            plans.append(plan)
+        raw = path.read_bytes()
+        path.write_bytes(raw + b"\n")
+        with self.assertRaisesRegex(ValueError, "过期"):
+            apply_fix_plans(self.root, plans)
+        path.write_bytes(raw)
+        apply_fix_plans(self.root, plans)
+        self.assertFalse(LinterEngine().run(load_project(self.root), cfg).findings)
 
 
 class AutofixAndServerTests(unittest.TestCase):
