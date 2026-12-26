@@ -1,4 +1,6 @@
-# eprj3-linter MCP 兼容性实测记录
+# eprj3-linter MCP 三模型、单客户端（Claude Code）兼容性验证
+
+记录范围限于下述历史版本与单一客户端，其他 MCP 客户端仍需单独验证。
 
 - 实测日期：2026-12-22
 - 实测对象：`eprj3-linter mcp`（stdio JSON-RPC 2.0，工具 `list_rules`、`lint`、`fix`、`undo`）
@@ -7,7 +9,7 @@
 - 网关：本机 Claude Code 网关 `http://127.0.0.1:3425`（通过 `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 注入，令牌不写入仓库、不记录在本文档）
 - 实测结论：**DeepSeek、GPT、Gemini 三家模型均成功连接 `eprj3-linter` MCP Server，并完成全部 7 次工具调用；案例 05/06 返回一致，`fix` 与 `undo` 均成功复检。**
 
-> 文中所有数字均取自 Claude Code `--output-format stream-json` 捕获到的 **MCP `tool_result` 原始载荷**，不是模型自述；原始 JSONL 与解析结果保存在测试临时目录 `C:/Users/35992/AppData/Local/Temp/eprj3-mcp-compat/`（见第 6 节）。
+> 文中所有数字均取自 Claude Code `--output-format stream-json` 捕获到的 **MCP `tool_result` 原始载荷**，不是模型自述；原始 JSONL 与解析结果保存在测试临时目录 `<tmp>/eprj3-mcp-compat/`（见第 6 节）。
 
 ## 1. 被测试模型
 
@@ -43,7 +45,7 @@
 }
 ```
 
-- `<repo>` 为本机仓库绝对路径（实测为 `C:/Users/35992/Documents/Alma/2026-12-07/alma/eprj3-linter`）。
+- 将 `<repo>` 替换为仓库根目录的绝对路径，`<tmp>` 表示系统临时目录，`<TMP>` 表示本次测试的工作目录。
 - 未在 JSON 中写入任何 API Key、Token 或网关密钥；MCP Server 本身不需要鉴权。
 - 关键点：使用 `--strict-mcp-config --mcp-config <file>` 仅加载本次的 `eprj3-linter` stdio MCP，不加载宿主已配置的其他 MCP（如 `magpie`、`openmotion`）。
 
@@ -70,13 +72,13 @@ claude -p "<prompt>" \
 ## 3. 防污染与隔离措施
 
 1. 测试前把案例 05、06 整目录复制到每家模型独立的临时目录：
-   - `C:/Users/35992/AppData/Local/Temp/eprj3-mcp-compat/run-deepseek/`
+   - `<tmp>/eprj3-mcp-compat/run-deepseek/`
    - `.../run-gpt/`
    - `.../run-gemini/`
 2. 提示词与 MCP 调用只指向副本绝对路径，禁止访问仓库原始 `cases/`。
-3. 测试前后对原始案例目录全部 12 个文件计算 SHA-256，`diff` 结果为空：**仓库原始案例 05/06 文件零改动**。
+3. 测试前后对原始案例目录全部 12 个文件（Git 跟踪 8 个，另有 4 个未入 Git 的预览缓存）计算 SHA-256，`diff` 结果为空：**仓库原始案例 05/06 文件零改动**。
 4. 每家模型 `undo` 后再对副本与原始案例逐文件比对 SHA-256：三份副本均与原始文件一致，`.eprj3_linter_backups/` 为空（备份快照已被 `undo` 删除）。
-5. 直接运行仓库基线复核：`case 05` exit 0、`summary errors=0 warnings=0`；`case 06` exit 1、`errors=3 warnings=1`、规则行号与模型 MCP 返回一致；单测 `28 tests OK (skipped=2)`。
+5. 直接运行仓库基线复核：`case 05` exit 0、`summary errors=0 warnings=0`；`case 06` exit 1、`errors=3 warnings=1`、规则行号与模型 MCP 返回一致；当时的测试基线为默认 26 通过 / 2 跳过，开启集成测试 28/28（`EPRJ3_RUN_LCEDA_TESTS=1`）。后续新增回归用例不计入该历史基线。
 
 ## 4. 实测结果
 
@@ -92,7 +94,7 @@ claude -p "<prompt>" \
 | 撤销修复 | `undo(project_path=<CASE06>)` | `restored=2`（恢复 2 个被修改文件：`pcb/Board1.epcb2`、`sch/Main/Sheet1.esch2`）；内嵌报告 `total=4, errors=3, warnings=1, info=0, parse_issues=0`；`can_undo=false` |
 | 撤销后复检 | `lint(project_path=<CASE06>)` | `total=4, errors=3, warnings=1, info=0, parse_issues=0`；`can_undo=false`，与初检完全一致 |
 
-案例 06 修复内容（`fix` 命中 4 项可自动修复项）：`Board1.epcb2:36/:37` Top:VBUS 线宽 4→6 mil、`Sheet1.esch2:10`（ATTR，定位行 8）R2 阻值 `10k`→`5.1k`、`Board1.epcb2:28` 丝印 D1 的 `y` 950→899.5 mil。
+案例 06 修复内容（`fix` 命中 4 项可自动修复项）：`Board1.epcb2:36/:37` Top:VBUS 线宽 4→6 mil、`Sheet1.esch2:10`（ATTR，定位行 8）R2 仅修改 `Value` 属性（`10k`→`5.1k`），其他属性保持原样、`Board1.epcb2:28` 丝印 D1 的 `y` 950→899.5 mil。
 
 ### 4.2 案例 06 初检 findings（修复前 / 撤销后）
 
@@ -117,8 +119,9 @@ claude -p "<prompt>" \
 
 ```bash
 # 1) 复制案例到临时目录（每家模型独立副本，避免污染原始文件）
-TMP=<tmp>/eprj3-mcp-compat
-mkdir -p "$TMP/run-<model>" && cp -r cases/05_* cases/06_* "$TMP/run-<model>/"
+TMP="$(mktemp -d)"
+MODEL_ID_SAFE=deepseek  # 另两轮分别替换为 gpt、gemini
+mkdir -p "$TMP/run-${MODEL_ID_SAFE}" && cp -r cases/05_* cases/06_* "$TMP/run-${MODEL_ID_SAFE}/"
 
 # 2) 写入第 2.1 节的 mcp-config.json（仅替换 <repo> 为仓库绝对路径）
 
@@ -126,17 +129,17 @@ mkdir -p "$TMP/run-<model>" && cp -r cases/05_* cases/06_* "$TMP/run-<model>/"
 #    解析 MCP tool_use / tool_result，核对 list_rules / lint / fix / undo 原始载荷
 
 # 4) 清理临时副本（测试完成后执行）
-rm -rf "$TMP/run-<model>"
+rm -rf "$TMP/run-${MODEL_ID_SAFE}"
 ```
 
 ## 6. 原始证据位置（本机临时目录，不随仓库提交）
 
-- 配置：`C:/Users/35992/AppData/Local/Temp/eprj3-mcp-compat/mcp-config.json`（无密钥）
-- 原始输出：`.../eprj3-mcp-compat/evidence/{deepseek,gpt,gemini}/stream.jsonl`、`stderr.txt`
-- 解析结果：`.../eprj3-mcp-compat/evidence/{deepseek,gpt,gemini}/parsed.json`
+- 配置：`<tmp>/eprj3-mcp-compat/mcp-config.json`（无密钥）
+- 原始输出：`<tmp>/eprj3-mcp-compat/evidence/{deepseek,gpt,gemini}/stream.jsonl`、`stderr.txt`
+- 解析结果：`<tmp>/eprj3-mcp-compat/evidence/{deepseek,gpt,gemini}/parsed.json`
 - 测试用案例副本 `run-{deepseek,gpt,gemini}/` 已在验证与 `undo` 后清理
-- 原始案例哈希：`.../eprj3-mcp-compat/case-originals-{before,after}.sha256`（前后一致）
-- 基线 CLI 输出：`.../eprj3-mcp-compat/baseline-05_*.json`、`baseline-06_*.json`
+- 原始案例哈希：`<tmp>/eprj3-mcp-compat/case-originals-{before,after}.sha256`（前后一致）
+- 基线 CLI 输出：`<tmp>/eprj3-mcp-compat/baseline-05_*.json`、`baseline-06_*.json`
 
 ## 7. 兼容性结论
 
