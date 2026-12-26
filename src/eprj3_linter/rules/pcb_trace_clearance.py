@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from itertools import chain, combinations, product
 
 from eprj3_linter.models import (
     COPPER_LAYER_IDS,
@@ -13,7 +14,6 @@ from eprj3_linter.models import (
     Eprj3Project,
     Finding,
     LintConfig,
-    PcbLine,
     PcbPad,
     PcbVia,
     Severity,
@@ -42,12 +42,16 @@ def _pad_on_copper_layer(pad: PcbPad, layer_id: int) -> bool:
     return pad.layer_id == LAYER_MULTI or pad.layer_id == layer_id
 
 
+_COPPER_STACK = [LAYER_TOP, *sorted(COPPER_LAYER_IDS - {LAYER_TOP, LAYER_BOTTOM}), LAYER_BOTTOM]
+_LAYER_RANK = {layer: i for i, layer in enumerate(_COPPER_STACK)}
+
+
 def _via_on_copper_layer(via: PcbVia, layer_id: int) -> bool:
-    lo = min(via.start_layer_id, via.end_layer_id)
-    hi = max(via.start_layer_id, via.end_layer_id)
-    if layer_id in {LAYER_TOP, LAYER_BOTTOM}:
-        return True
-    return lo <= layer_id <= hi
+    start = _LAYER_RANK.get(via.start_layer_id)
+    end = _LAYER_RANK.get(via.end_layer_id)
+    if start is None or end is None:
+        return False
+    return min(start, end) <= _LAYER_RANK.get(layer_id, -1) <= max(start, end)
 
 
 def _different_active_nets(net_a: str, net_b: str) -> bool:
@@ -104,14 +108,18 @@ class TraceWidthAndClearanceRule(BaseRule):
                     )
 
             # 2. 按铜层检查异网络间距
-            active_layers = sorted(
-                {ln.layer_id for ln in copper_lines}
-                | {p.layer_id for p in pcb.pads if p.layer_id in COPPER_LAYER_IDS}
-                | ({LAYER_TOP, LAYER_BOTTOM} if any(p.layer_id == LAYER_MULTI for p in pcb.pads) or pcb.vias else set())
-            )
+            # 两段重叠的过孔区间至少有一个端点在公共层内。
+            active_layers = {ln.layer_id for ln in copper_lines}
+            active_layers.update(p.layer_id for p in pcb.pads)
+            for via in pcb.vias:
+                active_layers.update((via.start_layer_id, via.end_layer_id))
+            if LAYER_MULTI in active_layers:
+                active_layers.update((LAYER_TOP, LAYER_BOTTOM))
 
             seen_pairs: set[tuple[str, str]] = set()
-            for layer_id in active_layers:
+            for layer_id in _COPPER_STACK:
+                if layer_id not in active_layers:
+                    continue
                 layer_name = _layer_label(layer_id)
                 l_lines = [ln for ln in copper_lines if ln.layer_id == layer_id]
                 l_pads = [p for p in pcb.pads if _pad_on_copper_layer(p, layer_id)]
@@ -281,34 +289,67 @@ class TraceWidthAndClearanceRule(BaseRule):
                                 )
                             )
 
+                # 2e) 焊盘 - 过孔、过孔 - 过孔间距
+                for obj, via in chain(product(l_pads, l_vias), combinations(l_vias, 2)):
+                    if not _different_active_nets(obj.net_name, via.net_name):
+                        continue
+                    pair_key = tuple(sorted((obj.id, via.id)))
+                    if pair_key in seen_pairs:
+                        continue
+                    if isinstance(obj, PcbPad):
+                        kind = "焊盘"
+                        distance = point_to_pad_edge_distance_mil(via.x_mil, via.y_mil, obj)
+                    else:
+                        kind = "过孔"
+                        distance = math.hypot(obj.x_mil - via.x_mil, obj.y_mil - via.y_mil)
+                        distance -= obj.diameter_mil / 2
+                    edge_dist = max(0.0, distance - via.diameter_mil / 2)
+                    if edge_dist < min_clr:
+                        seen_pairs.add(pair_key)
+                        findings.append(
+                            Finding(
+                                rule_id=self.meta.rule_id,
+                                severity=self.meta.default_severity,
+                                category=self.meta.category,
+                                title=f"{kind}与异网络过孔安全间距不足",
+                                message=(
+                                    f"{layer_name} 层{kind} {obj.net_name} 与过孔 {via.net_name} "
+                                    f"净间距仅 {edge_dist:.2f} mil，小于 {min_clr:.2f} mil。"
+                                ),
+                                file_path=str(pcb.file_path),
+                                line_no=obj.line_no,
+                                element_id=obj.id,
+                                location=f"{layer_name}:{obj.id}<->{via.id}",
+                                suggestion=f"请将间距增加至 >= {min_clr:.1f} mil。",
+                                metadata={"clearance_mil": round(edge_dist, 3),
+                                          "min_clearance_mil": min_clr, "other_id": via.id},
+                            )
+                        )
+
         return findings
 
 
 def _pad_to_pad_edge_mil(pa: PcbPad, pb: PcbPad) -> float:
-    """近似计算两焊盘的边缘最小距离（mil）。"""
-    # 若两者均为圆焊盘，精确圆心距减半径和
-    if (
-        pa.pad_type.upper() in {"ELLIPSE", "CIRCLE", "ROUND"}
-        and pb.pad_type.upper() in {"ELLIPSE", "CIRCLE", "ROUND"}
-        and abs(pa.width_mil - pa.height_mil) <= 1e-6
-        and abs(pb.width_mil - pb.height_mil) <= 1e-6
-    ):
-        return math.hypot(pb.center_x_mil - pa.center_x_mil, pb.center_y_mil - pa.center_y_mil) - 0.5 * (
-            pa.width_mil + pb.width_mil
-        )
+    """圆形和旋转矩形焊盘的最小净距，包含或相交时为零。"""
+    for pad, other in ((pa, pb), (pb, pa)):
+        w = max(pad.width_mil, pad.hole_width_mil, 0.0)
+        h = max(pad.height_mil, pad.hole_height_mil, 0.0)
+        if pad.pad_type.upper() in {"ELLIPSE", "CIRCLE", "ROUND"} and abs(w - h) <= 1e-6:
+            d = point_to_pad_edge_distance_mil(pad.center_x_mil, pad.center_y_mil, other)
+            return max(0.0, d - w / 2)
 
-    # 通用情况：对矩形角点及中心点采样求最小边界距，足够精确且稳健
-    def rect_corners(pad: PcbPad) -> list[tuple[float, float]]:
-        hx = max(pad.width_mil, pad.hole_width_mil, 0.0) * 0.5
-        hy = max(pad.height_mil, pad.hole_height_mil, 0.0) * 0.5
-        rad = math.radians(pad.angle)
-        ca, sa = math.cos(rad), math.sin(rad)
-        pts = [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy), (0.0, -hy), (0.0, hy), (-hx, 0.0), (hx, 0.0)]
-        return [
-            (pad.center_x_mil + px * ca - py * sa, pad.center_y_mil + px * sa + py * ca)
-            for px, py in pts
-        ]
-
-    d_ab = min(point_to_pad_edge_distance_mil(x, y, pb) for x, y in rect_corners(pa))
-    d_ba = min(point_to_pad_edge_distance_mil(x, y, pa) for x, y in rect_corners(pb))
-    return min(d_ab, d_ba)
+    # pa 完全包住 pb 时，pa 的边不会穿过 pb。
+    if point_to_pad_edge_distance_mil(pb.center_x_mil, pb.center_y_mil, pa) == 0:
+        return 0.0
+    hx = max(pa.width_mil, pa.hole_width_mil, 0.0) / 2
+    hy = max(pa.height_mil, pa.hole_height_mil, 0.0) / 2
+    rad = math.radians(pa.angle)
+    ca, sa = math.cos(rad), math.sin(rad)
+    corners = [
+        (pa.center_x_mil + x * ca - y * sa, pa.center_y_mil + x * sa + y * ca)
+        for x, y in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))
+    ]
+    return min(
+        segment_to_pad_edge_distance_mil(*corners[i - 1], *corner, pb)
+        for i, corner in enumerate(corners)
+    )

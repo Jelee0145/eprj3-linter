@@ -36,6 +36,11 @@ class LinterEngine:
         self.rules.append(rule)
 
     def active_rules(self, config: LintConfig) -> list[BaseRule]:
+        known = {rule.meta.rule_id for rule in self.rules}
+        unknown = (set(config.enabled_rules or ()) | set(config.disabled_rules)) - known
+        if unknown:
+            raise ValueError(f"未知规则 ID: {', '.join(sorted(unknown))}")
+
         result: list[BaseRule] = []
         for rule in self.rules:
             rid = rule.meta.rule_id

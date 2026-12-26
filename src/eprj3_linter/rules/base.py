@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from eprj3_linter.models import Eprj3Project, Finding, LintConfig, PcbPad, Severity
 
 _RESISTANCE_RE = re.compile(
-    r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGrRΩ]?)\s*(?:([0-9]+))?\s*(?:ohm|ohms|Ω)?\s*$",
-    re.IGNORECASE,
+    r"(\d+(?:\.\d+)?)\s*([kKmMgGrR\u03A9]?)(\d*)\s*(?:(?i:ohms?)|\u03A9)?"
 )
+_TOLERANCE_RE = re.compile(r"\s*(?:\u00B1|\+/-)?\s*\d+(?:\.\d+)?\s*%$")
 
 POWER_NET_PATTERNS = re.compile(
     r"^(?:\+?(?:1V2|1V5|1V8|2V5|3V3|3\.3V|5V|9V|12V|24V)|"
@@ -48,35 +48,17 @@ def parse_resistance_ohms(raw: str | None) -> float | None:
     if not raw:
         return None
     text = raw.strip().replace("Ω", "Ω").replace("ω", "Ω")
-    if not text:
-        return None
-
-    # 处理 5K1 / 4R7 / 5k1Ω 这类缩写
-    compact = re.match(r"^\s*(\d+)\s*([rRkKmM])\s*(\d+)\s*(?:ohm|ohms|Ω)?\s*$", text)
-    if compact:
-        whole = int(compact.group(1))
-        unit = compact.group(2).upper()
-        frac = compact.group(3)
-        value = float(f"{whole}.{frac}")
-        mult = {"R": 1.0, "K": 1_000.0, "M": 1_000_000.0}[unit]
-        return value * mult
-
-    match = _RESISTANCE_RE.match(text)
+    text = _TOLERANCE_RE.sub("", text)
+    match = _RESISTANCE_RE.fullmatch(text)
     if not match:
         return None
-    base = float(match.group(1))
-    unit = (match.group(2) or "").upper()
-    if match.group(3) and unit:
-        base = float(f"{int(base)}.{match.group(3)}")
-    mult = {
-        "": 1.0,
-        "R": 1.0,
-        "Ω": 1.0,
-        "K": 1_000.0,
-        "M": 1_000_000.0,
-        "G": 1_000_000_000.0,
-    }.get(unit, 1.0)
-    return base * mult
+    number, unit, fraction = match.groups()
+    if fraction:
+        if not unit or "." in number:
+            return None
+        number = f"{number}.{fraction}"
+    multiplier = {"m": 1e-3, "k": 1e3, "K": 1e3, "M": 1e6, "g": 1e9, "G": 1e9}
+    return float(number) * multiplier.get(unit, 1.0)
 
 
 def is_ground_net(net_name: str | None) -> bool:

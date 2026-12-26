@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from eprj3_linter.models import Eprj3Project, Finding, LintConfig, SchDocument, Severity
+from eprj3_linter.models import Eprj3Project, Finding, LintConfig, PcbDocument, SchDocument, Severity
 from eprj3_linter.rules.base import (
     BaseRule,
     RuleMeta,
@@ -26,6 +26,7 @@ class _ResistorInfo:
     value_raw: str
     ohms: float | None
     nets: set[str] = field(default_factory=set)
+    incomplete_pads: bool = False
     file_path: str = ""
     line_no: int | None = None
     element_id: str | None = None
@@ -39,8 +40,19 @@ class _TypeCConnector:
     element_id: str | None
     cc1_nets: set[str] = field(default_factory=set)
     cc2_nets: set[str] = field(default_factory=set)
-    cc1_unconnected: bool = False
-    cc2_unconnected: bool = False
+    pcb_cc1_nets: set[str] = field(default_factory=set)
+    pcb_cc2_nets: set[str] = field(default_factory=set)
+    pcb_cc_pads: set[str] = field(default_factory=set)
+
+
+def _board_id(project: Eprj3Project, doc: SchDocument | PcbDocument) -> str:
+    index = project.index
+    uuid = doc.doc_head.uuid if doc.doc_head else ""
+    if isinstance(doc, SchDocument):
+        sheet = index.sheets.get(uuid, {})
+        key = doc.schematic_uuid or sheet.get("schematic_uuid", "")
+        return index.schematics.get(key, {}).get("board", "")
+    return index.pcbs.get(uuid, {}).get("board", "")
 
 
 def _resolve_sch_wire_nets(sch: SchDocument) -> dict[str, str]:
@@ -87,11 +99,42 @@ class TypeCCCPulldownRule(BaseRule):
 
     def check(self, project: Eprj3Project, config: LintConfig) -> list[Finding]:
         findings: list[Finding] = []
+        sheets = project.schematics
+        matched = set()
+        for pcb in project.pcbs:
+            board = _board_id(project, pcb)
+            related = [sch for sch in sheets if board and _board_id(project, sch) == board]
+            if not related and len(project.pcbs) == len(sheets) == 1:
+                if not board or not _board_id(project, sheets[0]):
+                    related = sheets
+            # 同板多页若重复使用位号，不能凭位号唯一对应 PCB。歧义页单独检查。
+            if len(related) > 1:
+                seen: set[str] = set()
+                ambiguous: set[str] = set()
+                page_designators = []
+                for sch in related:
+                    names = {c.designator.strip() for c in sch.components if c.attrs.get("Designator")}
+                    ambiguous.update(names & seen)
+                    seen.update(names)
+                    page_designators.append((sch, names))
+                related = [sch for sch, names in page_designators if not names & ambiguous]
+            matched.update(id(sch) for sch in related)
+            findings.extend(self._check_scope(related, pcb, config))
+        for sch in sheets:
+            if id(sch) not in matched:
+                findings.extend(self._check_scope([sch], None, config))
+        return findings
+
+    def _check_scope(
+        self, sheets: list[SchDocument], pcb: PcbDocument | None, config: LintConfig
+    ) -> list[Finding]:
+        findings: list[Finding] = []
         resistors_by_des: dict[str, _ResistorInfo] = {}
-        connectors: dict[str, _TypeCConnector] = {}
+        board_connectors: dict[str, _TypeCConnector] = {}
 
         # 1. 从原理图采集电阻阻值、器件信息、导线网络与引脚拓扑
-        for sch in project.schematics:
+        for sch in sheets:
+            connectors: dict[str, _TypeCConnector] = {}
             wire_nets = _resolve_sch_wire_nets(sch)
 
             for comp in sch.components:
@@ -172,19 +215,16 @@ class TypeCCCPulldownRule(BaseRule):
                         ):
                             matched_nets.add(wnet)
                             break
-                # 把引脚网络归属到最近的 Type-C 器件（或唯一 Type-C 器件）
-                target_conn = _find_nearest_connector(connectors, pin.x, pin.y, sch)
+                if pin.parent_component_id:
+                    target_conn = next(
+                        (c for c in connectors.values() if c.element_id == pin.parent_component_id),
+                        None,
+                    )
+                else:
+                    target_conn = _find_nearest_connector(connectors, pin.x, pin.y, sch)
                 if target_conn is not None:
-                    if pname == "CC1":
-                        if matched_nets:
-                            target_conn.cc1_nets.update(matched_nets)
-                        else:
-                            target_conn.cc1_unconnected = True
-                    else:
-                        if matched_nets:
-                            target_conn.cc2_nets.update(matched_nets)
-                        else:
-                            target_conn.cc2_unconnected = True
+                    nets = target_conn.cc1_nets if pname == "CC1" else target_conn.cc2_nets
+                    nets.update(matched_nets)
 
             # 如果存在 Type-C 连接器但原理图没有显式 PIN（常规独立符号库场景），
             # 收集本页中显式命名的 CC1/CC2 导线网络作为辅助映射
@@ -195,13 +235,16 @@ class TypeCCCPulldownRule(BaseRule):
                         all_sch_nets.add(lbl.net_label.strip())
                 if len(connectors) == 1:
                     only_conn = next(iter(connectors.values()))
-                    if not only_conn.cc1_nets and not only_conn.cc1_unconnected:
+                    if not only_conn.cc1_nets:
                         only_conn.cc1_nets.update(n for n in all_sch_nets if _CC1_NET_RE.search(n))
-                    if not only_conn.cc2_nets and not only_conn.cc2_unconnected:
+                    if not only_conn.cc2_nets:
                         only_conn.cc2_nets.update(n for n in all_sch_nets if _CC2_NET_RE.search(n))
 
+            board_connectors.update(connectors)
+
         # 2. 从 PCB 补全器件焊盘网络与 Type-C 连接器
-        for pcb in project.pcbs:
+        connectors = board_connectors
+        if pcb is not None:
             comp_by_id = {c.id: c for c in pcb.components}
             pads_by_comp: dict[str, list] = {}
             for pad in pcb.pads:
@@ -238,16 +281,17 @@ class TypeCCCPulldownRule(BaseRule):
                     if info.ohms is None and val_str:
                         info.ohms = parse_resistance_ohms(val_str)
                         info.value_raw = val_str
-                    for pad in comp_pads:
-                        if pad.net_name:
-                            info.nets.add(pad.net_name.strip())
+                    # 不将原理图的一端与 PCB 的另一端拼成接地通路。
+                    info.incomplete_pads = sum(bool(p.net_name.strip()) for p in comp_pads) < 2
+                    if comp_pads:
+                        info.nets = {p.net_name.strip() for p in comp_pads if p.net_name.strip()}
 
                 has_both_cc_pads = any(
                     _CC1_NET_RE.search(p.net_name) for p in comp_pads if p.net_name
                 ) and any(
                     _CC2_NET_RE.search(p.net_name) for p in comp_pads if p.net_name
                 )
-                if not is_res and (_TYPEC_RE.search(desc_text) or has_both_cc_pads):
+                if not is_res and (_TYPEC_RE.search(desc_text) or has_both_cc_pads or des in connectors):
                     conn = connectors.setdefault(
                         des,
                         _TypeCConnector(
@@ -259,13 +303,21 @@ class TypeCCCPulldownRule(BaseRule):
                     )
                     for pad in comp_pads:
                         n = pad.net_name.strip()
-                        if not n:
-                            continue
                         pnum = pad.num.strip().upper()
-                        if _CC1_NET_RE.search(n) or pnum in {"A5", "CC1"}:
-                            conn.cc1_nets.add(n)
-                        if _CC2_NET_RE.search(n) or pnum in {"B5", "CC2"}:
-                            conn.cc2_nets.add(n)
+                        if pnum in {"A5", "CC1"}:
+                            channel = "CC1"
+                        elif pnum in {"B5", "CC2"}:
+                            channel = "CC2"
+                        elif _CC1_NET_RE.search(n):
+                            channel = "CC1"
+                        elif _CC2_NET_RE.search(n):
+                            channel = "CC2"
+                        else:
+                            continue
+                        conn.pcb_cc_pads.add(channel)
+                        if n:
+                            nets = conn.pcb_cc1_nets if channel == "CC1" else conn.pcb_cc2_nets
+                            nets.add(n)
 
         if not connectors:
             return findings
@@ -273,108 +325,84 @@ class TypeCCCPulldownRule(BaseRule):
         # 3. 逐个 Type-C 连接器评估 CC1 / CC2 下拉合规性
         low_ohm = config.cc_target_ohms * (1.0 - config.cc_tolerance_ratio)
         high_ohm = config.cc_target_ohms * (1.0 + config.cc_tolerance_ratio)
-        all_resistors = list(resistors_by_des.values())
-
         for conn in connectors.values():
-            if conn.cc1_nets and conn.cc2_nets and conn.cc1_nets == conn.cc2_nets:
-                shared = ", ".join(sorted(conn.cc1_nets))
+            sch1, sch2 = conn.cc1_nets, conn.cc2_nets
+            pcb1, pcb2 = conn.pcb_cc1_nets, conn.pcb_cc2_nets
+            channels = (("CC1", sch1, pcb1), ("CC2", sch2, pcb2))
+            conflict = any(s and p and s != p for _, s, p in channels)
+            if (sch1 & sch2) or (pcb1 & pcb2) or (sch1 & pcb2) or (sch2 & pcb1) or conflict:
+                details = "，".join(
+                    f"{name} 原理图 {sorted(s)} / PCB {sorted(p)}" for name, s, p in channels
+                )
                 findings.append(
                     Finding(
                         rule_id=self.meta.rule_id,
                         severity=self.meta.default_severity,
                         category=self.meta.category,
-                        title="Type-C CC1 与 CC2 短接共用同一网络",
-                        message=(
-                            f"Type-C 连接器 {conn.designator} 的 CC1 与 CC2 共用网络 `{shared}`。"
-                            "USB Type-C 规范禁止 CC1/CC2 短接共用单颗下拉电阻，否则带 E-Marker 线缆将无法识别。"
-                        ),
+                        title="Type-C CC1 与 CC2 短接或网络归属冲突",
+                        message=f"Type-C 连接器 {conn.designator} 的 CC 网络异常。{details}。",
                         file_path=conn.file_path,
                         line_no=conn.line_no,
                         element_id=conn.element_id,
                         location=conn.designator,
-                        suggestion="请将 CC1 与 CC2 拆分为独立网络，并各自通过一颗 5.1kΩ (±1%) 电阻下拉到 GND。",
+                        suggestion="请核对两侧网络，确保 CC1 与 CC2 独立下拉至 GND。",
                     )
                 )
                 continue
 
-            for ch_name, ch_nets, ch_unconnected in (
-                ("CC1", conn.cc1_nets, conn.cc1_unconnected),
-                ("CC2", conn.cc2_nets, conn.cc2_unconnected),
-            ):
-                if ch_unconnected or not ch_nets:
-                    findings.append(
-                        Finding(
-                            rule_id=self.meta.rule_id,
-                            severity=self.meta.default_severity,
-                            category=self.meta.category,
-                            title=f"Type-C {ch_name} 引脚缺少 5.1kΩ 下拉网络",
-                            message=(
-                                f"Type-C 连接器 {conn.designator} 的 {ch_name} 引脚未连接到有效的 CC 下拉网络"
-                                "（可能悬空或未标注网络名称）。"
-                            ),
-                            file_path=conn.file_path,
-                            line_no=conn.line_no,
-                            element_id=conn.element_id,
-                            location=f"{conn.designator}.{ch_name}",
-                            suggestion=f"请为 {conn.designator} 的 {ch_name} 引脚连接一颗 5.1kΩ 下拉电阻到 GND。",
-                        )
-                    )
-                    continue
-
-                pulldown_resistors = [
-                    r
-                    for r in all_resistors
-                    if (r.nets & ch_nets) and any(is_ground_net(n) for n in r.nets)
+            for name, sch_nets, pcb_nets in channels:
+                nets = pcb_nets if name in conn.pcb_cc_pads else sch_nets
+                grounded = [
+                    r for r in resistors_by_des.values()
+                    if r.nets & nets and any(is_ground_net(n) for n in r.nets - nets)
                 ]
-                if not pulldown_resistors:
-                    nets_str = ", ".join(sorted(ch_nets))
-                    findings.append(
-                        Finding(
-                            rule_id=self.meta.rule_id,
-                            severity=self.meta.default_severity,
-                            category=self.meta.category,
-                            title=f"Type-C {ch_name} 缺少接地 5.1kΩ 下拉电阻",
-                            message=(
-                                f"Type-C 连接器 {conn.designator} 的 {ch_name} 网络（`{nets_str}`）"
-                                "未找到同时连接该网络与 GND 的下拉电阻。"
-                            ),
-                            file_path=conn.file_path,
-                            line_no=conn.line_no,
-                            element_id=conn.element_id,
-                            location=f"{conn.designator}.{ch_name}",
-                            suggestion=f"请在 `{nets_str}` 与 GND 之间添加一颗 5.1kΩ 电阻。",
-                        )
+                location = f"{conn.designator}.{name}"
+                source: _TypeCConnector | _ResistorInfo = conn
+                severity = self.meta.default_severity
+                suggestion = "请核对该支路的连接及下拉电阻阻值。"
+                incomplete = any(
+                    r.incomplete_pads and (not r.nets or r.nets & nets)
+                    for r in resistors_by_des.values()
+                )
+                if not grounded and name in conn.pcb_cc_pads and not incomplete:
+                    title = f"Type-C {name} 缺少接地 5.1kΩ 下拉电阻"
+                    message = f"{location} 的 PCB 网络 {sorted(nets)} 未找到接至 GND 的下拉电阻。"
+                elif not grounded or any(r.ohms is None for r in grounded):
+                    severity = Severity.WARNING
+                    title = f"Type-C {name} 下拉证据不足"
+                    message = f"{location} 缺少可靠的接地拓扑或阻值证据，无法确定下拉是否合规。"
+                else:
+                    values = [r.ohms for r in grounded if r.ohms is not None]
+                    equivalent = min(values)
+                    if len(values) > 1 and equivalent > 0:
+                        equivalent = 1 / sum(1 / v for v in values)
+                    if low_ohm <= equivalent <= high_ohm:
+                        continue
+                    # 并联异常定位到连接器，避免自动修复误改其中一颗电阻。
+                    if len(grounded) == 1:
+                        source = grounded[0]
+                        title = f"Type-C {name} 下拉电阻阻值不符合 5.1kΩ 规范"
+                    else:
+                        title = f"Type-C {name} 并联下拉等效阻值异常"
+                    parts = ", ".join(f"{r.designator}={r.value_raw}" for r in grounded)
+                    message = (
+                        f"{location} 接地电阻 [{parts}] 等效阻值为 {equivalent:g}Ω，"
+                        f"超出 {low_ohm:g}–{high_ohm:g}Ω 范围。"
                     )
-                    continue
-
-                valid_5k1 = [
-                    r
-                    for r in pulldown_resistors
-                    if r.ohms is not None and low_ohm <= r.ohms <= high_ohm
-                ]
-                if not valid_5k1:
-                    found_desc = ", ".join(
-                        f"{r.designator}={r.value_raw or '?'}" for r in pulldown_resistors
+                findings.append(
+                    Finding(
+                        rule_id=self.meta.rule_id,
+                        severity=severity,
+                        category=self.meta.category,
+                        title=title,
+                        message=message,
+                        file_path=source.file_path,
+                        line_no=source.line_no,
+                        element_id=source.element_id,
+                        location=location,
+                        suggestion=suggestion,
                     )
-                    nets_str = ", ".join(sorted(ch_nets))
-                    findings.append(
-                        Finding(
-                            rule_id=self.meta.rule_id,
-                            severity=self.meta.default_severity,
-                            category=self.meta.category,
-                            title=f"Type-C {ch_name} 下拉电阻阻值不符合 5.1kΩ 规范",
-                            message=(
-                                f"Type-C 连接器 {conn.designator} 的 {ch_name} 网络（`{nets_str}`）"
-                                f"已连接接地电阻 [{found_desc}]，但不在 5.1kΩ ±{int(config.cc_tolerance_ratio * 100)}% 范围内。"
-                            ),
-                            file_path=pulldown_resistors[0].file_path or conn.file_path,
-                            line_no=pulldown_resistors[0].line_no or conn.line_no,
-                            element_id=pulldown_resistors[0].element_id,
-                            location=f"{conn.designator}.{ch_name}",
-                            suggestion="请将下拉电阻更换为 5.1kΩ (1%)。",
-                        )
-                    )
-
+                )
         return findings
 
 
